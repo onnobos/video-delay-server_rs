@@ -1,0 +1,8 @@
+target/
+recordings/
+thumbnails/
+logs/
+bin/
+*.prev
+*.new
+.DS_Store

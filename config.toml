@@ -1,0 +1,31 @@
+host = "0.0.0.0"
+port = 8001
+api_token = ""
+
+[capture]
+cam_unique_id = "0x22000000c45636b"
+cam_name = "USB Camera"
+width = 1280
+height = 720
+fps = 30
+bitrate_bps = 5000000
+gop_frames = 15
+raw_tap_stride = 3
+downscale_oversized = true
+
+[delay]
+delay_seconds = 4
+max_delay_seconds = 120
+max_ring_bytes = 134217728
+
+[overlays]
+show_timestamp = true
+show_fps = true
+show_camera_name = false
+show_cv_overlays = true
+
+[recording]
+record_on_stream = false
+recordings_dir = "recordings"
+thumbnails_dir = "thumbnails"
+logs_dir = "logs"

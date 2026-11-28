@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Video Delay Server v3 (Rust + VideoToolbox)</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <header>
+    <h1>Video Delay Server <span id="camBadge" style="color:#8ea0b8;font-weight:400;">— Connecting…</span></h1>
+    <nav class="nav-links">
+      <a href="/">Live Delay</a>
+      <a href="/gallery">Recordings &amp; Clips</a>
+    </nav>
+  </header>
+
+  <main class="layout">
+    <section class="stage" id="stage">
+      <video id="videoPlayer" autoplay playsinline muted></video>
+      <canvas id="overlayCanvas"></canvas>
+      <div id="stageToast" class="stage-toast"></div>
+      <button id="fsEnterCornerBtn" class="stage-fs-enter-btn" type="button" title="Full Screen (F)">Full Screen</button>
+      <div class="stage-fs-controls" id="fsControls">
+        <button id="fsSnapBtn" type="button">Snapshot</button>
+        <button id="fsClipBtn" class="primary" type="button">Save Last 30s</button>
+        <button id="fsPauseBtn" class="warn" type="button">Pause</button>
+        <button id="fsExitBtn" type="button">Exit Full Screen</button>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="card">
+        <h2>Delay &amp; Playback</h2>
+        <div class="row" style="margin-bottom:10px;">
+          <button id="streamBtn" class="success">Start Streaming</button>
+        </div>
+        <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
+          <span>Delay: <strong id="delayLabel">5s</strong></span>
+          <span id="bufferLabel" style="color:#8ea0b8;">0.0s buffered</span>
+        </div>
+        <input id="delaySlider" type="range" min="1" max="120" value="5" />
+        <div class="row" style="margin-top:10px;">
+          <button id="pauseBtn" class="warn">Pause</button>
+          <button id="clipBtn" class="primary">Save Last 30s</button>
+        </div>
+        <div class="row">
+          <button id="recBtn" class="success">Start Recording</button>
+          <button id="snapBtn">Snapshot</button>
+        </div>
+        <div class="row">
+          <button id="fsBtn">Full Screen</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Camera &amp; Overlays</h2>
+        <select id="cameraSelect" style="margin-bottom:10px;"></select>
+        <label class="toggle"><span>Show Timestamp</span><input id="chkTimestamp" type="checkbox" checked /></label>
+        <label class="toggle"><span>Show FPS</span><input id="chkFps" type="checkbox" checked /></label>
+        <label class="toggle"><span>Show Camera Name</span><input id="chkCamName" type="checkbox" /></label>
+        <label class="toggle"><span>Show AI Overlays</span><input id="chkCv" type="checkbox" checked /></label>
+        <label class="toggle"><span>Local Hide All Overlays</span><input id="chkLocalHide" type="checkbox" /></label>
+      </div>
+
+      <div class="card">
+        <h2>Live Telemetry</h2>
+        <div class="stat-grid">
+          <div class="stat-pill"><span>Capture FPS</span><strong id="statCap">0.0</strong></div>
+          <div class="stat-pill"><span>WebRTC FPS</span><strong id="statRtc">0.0</strong></div>
+          <div class="stat-pill"><span>Server RAM</span><strong id="statRam">0.0 MB</strong></div>
+          <div class="stat-pill"><span>Status</span><strong id="statState">Idle</strong></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Diagnostics &amp; Power</h2>
+        <div class="autostart-box">
+          <div>
+            <div class="autostart-title">
+              <span>Auto-Start on Mac Startup</span>
+              <span id="autostartBadge" class="badge-off">OFF</span>
+            </div>
+            <div class="autostart-sub">Launches automatically when macOS logs in</div>
+          </div>
+          <label class="switch" title="Switch auto-start on Mac startup on or off">
+            <input id="chkAutostart" type="checkbox" />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="row">
+          <button id="diagBtn">Run Doctor</button>
+          <button id="testPatBtn">Test Pattern</button>
+        </div>
+        <div class="row">
+          <button id="restartMacBtn" class="warn">Restart Mac</button>
+          <button id="shutdownMacBtn" class="danger">Shutdown</button>
+        </div>
+        <pre id="diagOut" style="font-size:0.74rem;color:#8ea0b8;white-space:pre-wrap;margin:8px 0 0;"></pre>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const stage = document.getElementById('stage');
+    const stageToast = document.getElementById('stageToast');
+    const video = document.getElementById('videoPlayer');
+    const canvas = document.getElementById('overlayCanvas');
+    const ctx = canvas.getContext('2d');
+    let toastTimer = null;
+
+    function showStageToast(msg) {
+      stageToast.textContent = msg;
+      stageToast.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => stageToast.classList.remove('show'), 2600);
+    }
+
+    function isFullscreenActive() {
+      return !!(document.fullscreenElement || document.webkitFullscreenElement || document.body.classList.contains('pseudo-fullscreen'));
+    }
+
+    async function enterFullscreen() {
+      try {
+        if (stage.requestFullscreen) {
+          await stage.requestFullscreen();
+        } else if (stage.webkitRequestFullscreen) {
+          stage.webkitRequestFullscreen();
+        } else {
+          document.body.classList.add('pseudo-fullscreen');
+        }
+      } catch (_) {
+        document.body.classList.add('pseudo-fullscreen');
+      }
+      setTimeout(syncCanvasGeometry, 60);
+    }
+
+    async function exitFullscreen() {
+      document.body.classList.remove('pseudo-fullscreen');
+      try {
+        if (document.fullscreenElement && document.exitFullscreen) {
+          await document.exitFullscreen();
+        } else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {
+          document.webkitExitFullscreen();
+        }
+      } catch (_) {}
+      setTimeout(syncCanvasGeometry, 60);
+    }
+
+    function toggleFullscreen() {
+      if (isFullscreenActive()) exitFullscreen();
+      else enterFullscreen();
+    }
+
+    const COCO_LIMBS = [
+      [5, 7], [7, 9], [6, 8], [8, 10], [5, 6], [5, 11], [6, 12],
+      [11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [0, 1], [0, 2], [1, 3], [2, 4]
+    ];
+
+    const telemetryQueue = [];
+    let latestTelemetry = null;
+    let isPaused = false;
+    let isRecording = false;
+    let isStreaming = false;
+    let pc = null;
+    let wsFallback = null;
+
+    function apiHeaders(extra = {}) {
+      const tok = localStorage.getItem('vds_api_token') || '';
+      return tok ? { ...extra, 'Authorization': `Bearer ${tok}` } : extra;
+    }
+
+    function syncCanvasGeometry() {
+      const rect = video.getBoundingClientRect();
+      const vw = video.videoWidth || 1280;
+      const vh = video.videoHeight || 720;
+      const aspect = vw / vh;
+      const boxAspect = rect.width / Math.max(1, rect.height);
+      let drawW = rect.width, drawH = rect.height, offX = 0, offY = 0;
+      if (boxAspect > aspect) {
+        drawW = rect.height * aspect;
+        offX = (rect.width - drawW) / 2;
+      } else {
+        drawH = rect.width / aspect;
+        offY = (rect.height - drawH) / 2;
+      }
+      const dpr = window.devicePixelRatio || 1;
+      canvas.style.left = `${video.offsetLeft + offX}px`;
+      canvas.style.top = `${video.offsetTop + offY}px`;
+      canvas.style.width = `${drawW}px`;
+      canvas.style.height = `${drawH}px`;
+      canvas.width = Math.max(1, Math.round(drawW * dpr));
+      canvas.height = Math.max(1, Math.round(drawH * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    new ResizeObserver(syncCanvasGeometry).observe(video);
+    video.addEventListener('loadedmetadata', syncCanvasGeometry);
+    document.addEventListener('fullscreenchange', () => setTimeout(syncCanvasGeometry, 50));
+    document.addEventListener('webkitfullscreenchange', () => setTimeout(syncCanvasGeometry, 50));
+    window.addEventListener('resize', () => setTimeout(syncCanvasGeometry, 50));
+
+    function pushTelemetry(msg) {
+      msg._recvMs = performance.now();
+      latestTelemetry = msg;
+      telemetryQueue.push(msg);
+      while (telemetryQueue.length > 40) telemetryQueue.shift();
+    }
+
+    function pickSyncedTelemetry() {
+      if (telemetryQueue.length === 0) return latestTelemetry;
+      // Offset ~70ms to match typical browser WebRTC jitter-buffer + decode latency
+      const targetTime = performance.now() - 70;
+      let chosen = telemetryQueue[0];
+      for (const item of telemetryQueue) {
+        if (item._recvMs <= targetTime) chosen = item;
+        else break;
+      }
+      return chosen || latestTelemetry;
+    }
+
+    function drawOverlays() {
+      const cssW = parseFloat(canvas.style.width) || canvas.width;
+      const cssH = parseFloat(canvas.style.height) || canvas.height;
+      ctx.clearRect(0, 0, cssW, cssH);
+
+      if (document.getElementById('chkLocalHide').checked) return;
+      const t = pickSyncedTelemetry();
+      if (!t) return;
+
+      const pills = [];
+      if (t.show_timestamp && t.capture_unix_ms) {
+        const d = new Date(t.capture_unix_ms);
+        pills.push(d.toLocaleTimeString([], { hour12: false }) + '.' + String(d.getMilliseconds()).padStart(3, '0'));
+      }
+      if (t.show_fps) pills.push(`${Number(t.fps || 0).toFixed(1)} FPS`);
+      if (t.show_camera_name && t.camera_name) pills.push(t.camera_name);
+      if (t.buffering) pills.push(`Buffering ${Number(t.buffered_seconds || 0).toFixed(1)}s / ${t.delay_seconds}s`);
+      if (t.paused) pills.push('PAUSED');
+
+      if (pills.length > 0) {
+        ctx.font = '600 13px -apple-system, BlinkMacSystemFont, monospace';
+        const text = pills.join('  |  ');
+        const tw = ctx.measureText(text).width;
+        ctx.fillStyle = 'rgba(11, 15, 23, 0.72)';
+        ctx.fillRect(12, 12, tw + 18, 26);
+        ctx.fillStyle = t.paused ? '#f59e0b' : '#f8fafc';
+        ctx.fillText(text, 21, 29);
+      }
+
+      if (t.show_cv_overlays && document.getElementById('chkCv').checked && t.cv) {
+        for (const b of (t.cv.boxes || [])) {
+          const x = b.x * cssW, y = b.y * cssH, w = b.w * cssW, h = b.h * cssH;
+          ctx.strokeStyle = b.color || '#22c55e';
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(x, y, w, h);
+          const lbl = `${b.label} ${Math.round((b.confidence || 0) * 100)}%`;
+          ctx.font = '600 12px -apple-system, sans-serif';
+          const lw = ctx.measureText(lbl).width + 10;
+          ctx.fillStyle = b.color || '#22c55e';
+          ctx.fillRect(x, Math.max(0, y - 20), lw, 20);
+          ctx.fillStyle = '#090d16';
+          ctx.fillText(lbl, x + 5, Math.max(14, y - 6));
+        }
+        for (const sk of (t.cv.skeletons || [])) {
+          const kps = sk.keypoints || [];
+          ctx.strokeStyle = '#38bdf8';
+          ctx.lineWidth = 2;
+          for (const [a, b] of COCO_LIMBS) {
+            if (kps[a] && kps[b] && kps[a][2] > 0.2 && kps[b][2] > 0.2) {
+              ctx.beginPath();
+              ctx.moveTo(kps[a][0] * cssW, kps[a][1] * cssH);
+              ctx.lineTo(kps[b][0] * cssW, kps[b][1] * cssH);
+              ctx.stroke();
+            }
+          }
+          ctx.fillStyle = '#facc15';
+          for (const kp of kps) {
+            if (kp[2] > 0.2) {
+              ctx.beginPath();
+              ctx.arc(kp[0] * cssW, kp[1] * cssH, 3.5, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        }
+      }
+    }
+
+    if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
+      const onFrame = () => {
+        drawOverlays();
+        video.requestVideoFrameCallback(onFrame);
+      };
+      video.requestVideoFrameCallback(onFrame);
+    } else {
+      const onRaf = () => { drawOverlays(); requestAnimationFrame(onRaf); };
+      requestAnimationFrame(onRaf);
+    }
+
+    function connectWsTelemetryFallback() {
+      if (wsFallback) return;
+      const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+      wsFallback = new WebSocket(`${proto}://${location.host}/ws/telemetry`);
+      wsFallback.onmessage = (ev) => {
+        try { pushTelemetry(JSON.parse(ev.data)); } catch (_) {}
+      };
+    }
+
+    async function startWebRtc() {
+      if (pc) pc.close();
+      pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+
+      // Browser creates "telemetry" DataChannel before createOffer() so SCTP is negotiated
+      const dc = pc.createDataChannel('telemetry', { ordered: false, maxRetransmits: 0 });
+      dc.onmessage = (ev) => {
+        try { pushTelemetry(JSON.parse(ev.data)); } catch (_) {}
+      };
+      dc.onerror = () => connectWsTelemetryFallback();
+
+      pc.ontrack = (ev) => {
+        if (video.srcObject !== ev.streams[0]) {
+          video.srcObject = ev.streams[0];
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      const res = await fetch('/offer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sdp: offer.sdp, type: offer.type })
+      });
+      if (!res.ok) throw new Error('SDP offer failed');
+      const answer = await res.json();
+      await pc.setRemoteDescription(answer);
+    }
+
+    async function refreshStatusAndCameras() {
+      const [stRes, camRes] = await Promise.all([fetch('/status'), fetch('/cameras')]);
+      const st = await stRes.json();
+      const cams = await camRes.json();
+
+      document.getElementById('camBadge').textContent = st.streaming
+        ? `— ${st.active_camera_name}`
+        : '— Idle (camera off)';
+      document.getElementById('delaySlider').value = st.delay_seconds;
+      document.getElementById('delayLabel').textContent = `${st.delay_seconds}s`;
+      document.getElementById('bufferLabel').textContent = `${st.buffered_seconds}s buffered`;
+      document.getElementById('statCap').textContent = st.health.cap_fps.toFixed(1);
+      document.getElementById('statRtc').textContent = st.health.rtc_fps.toFixed(1);
+      document.getElementById('statRam').textContent = `${st.health.ram_mb.toFixed(1)} MB`;
+      document.getElementById('statState').textContent = st.paused ? 'Paused' : (st.streaming ? 'Streaming' : 'Idle');
+
+      isStreaming = st.streaming;
+      isPaused = st.paused;
+      isRecording = st.recording;
+      const streamBtn = document.getElementById('streamBtn');
+      streamBtn.textContent = isStreaming ? 'Stop Streaming' : 'Start Streaming';
+      streamBtn.className = isStreaming ? 'danger' : 'success';
+      const pauseText = isPaused ? 'Resume' : 'Pause';
+      document.getElementById('pauseBtn').textContent = pauseText;
+      document.getElementById('fsPauseBtn').textContent = pauseText;
+      document.getElementById('recBtn').textContent = isRecording ? 'Stop Recording' : 'Start Recording';
+
+      document.getElementById('chkTimestamp').checked = st.settings.show_timestamp;
+      document.getElementById('chkFps').checked = st.settings.show_fps;
+      document.getElementById('chkCamName').checked = st.settings.show_camera_name;
+      document.getElementById('chkCv').checked = st.settings.show_cv_overlays;
+
+      const sel = document.getElementById('cameraSelect');
+      if (sel.options.length !== cams.length) {
+        sel.innerHTML = '';
+        for (const c of cams) {
+          const opt = document.createElement('option');
+          opt.value = c.unique_id;
+          opt.textContent = `[${c.index}] ${c.name} (${c.device_type})`;
+          if (c.unique_id === st.active_camera_unique_id) opt.selected = true;
+          sel.appendChild(opt);
+        }
+      }
+    }
+
+    async function patchSettings(body) {
+      await fetch('/settings', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+    }
+
+    document.getElementById('delaySlider').addEventListener('input', (e) => {
+      document.getElementById('delayLabel').textContent = `${e.target.value}s`;
+    });
+    document.getElementById('delaySlider').addEventListener('change', (e) => {
+      patchSettings({ delay_seconds: Number(e.target.value) });
+    });
+
+    document.getElementById('chkTimestamp').onchange = (e) => patchSettings({ show_timestamp: e.target.checked });
+    document.getElementById('chkFps').onchange = (e) => patchSettings({ show_fps: e.target.checked });
+    document.getElementById('chkCamName').onchange = (e) => patchSettings({ show_camera_name: e.target.checked });
+    document.getElementById('chkCv').onchange = (e) => patchSettings({ show_cv_overlays: e.target.checked });
+
+    document.getElementById('cameraSelect').onchange = async (e) => {
+      await fetch('/cameras/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ unique_id: e.target.value })
+      });
+      refreshStatusAndCameras();
+    };
+
+    async function togglePause() {
+      await fetch(isPaused ? '/stream/resume' : '/stream/pause', { method: 'POST' });
+      refreshStatusAndCameras();
+    }
+
+    async function saveLast30sClip() {
+      const res = await fetch('/record/clip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ seconds: 30 })
+      });
+      const data = await res.json();
+      const msg = res.ok
+        ? `Clip saved: ${data.filename} (${data.duration_seconds.toFixed(1)}s)`
+        : `Clip error: ${data.error || JSON.stringify(data)}`;
+      document.getElementById('diagOut').textContent = msg;
+      showStageToast(msg);
+    }
+
+    async function downloadSnapshot() {
+      try {
+        const res = await fetch('/snapshot?burn_overlays=true');
+        if (!res.ok) {
+          const err = await res.text();
+          showStageToast(`Snapshot unavailable: ${err}`);
+          return;
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `snapshot_${ts}.jpg`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        showStageToast('Snapshot saved');
+      } catch (err) {
+        showStageToast(`Snapshot error: ${err}`);
+      }
+    }
+
+    document.getElementById('streamBtn').onclick = async () => {
+      const btn = document.getElementById('streamBtn');
+      btn.disabled = true;
+      try {
+        const res = await fetch(isStreaming ? '/stream/stop' : '/stream/start', { method: 'POST' });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          showStageToast(`Stream error: ${err.error || res.status}`);
+        } else if (!isStreaming) {
+          if (!pc || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            startWebRtc().catch(() => connectWsTelemetryFallback());
+          }
+          showStageToast('Camera & streaming started');
+        } else {
+          showStageToast('Streaming & camera stopped');
+        }
+      } finally {
+        btn.disabled = false;
+        refreshStatusAndCameras();
+      }
+    };
+
+    document.getElementById('pauseBtn').onclick = togglePause;
+    document.getElementById('fsPauseBtn').onclick = togglePause;
+    document.getElementById('clipBtn').onclick = saveLast30sClip;
+    document.getElementById('fsClipBtn').onclick = saveLast30sClip;
+    document.getElementById('snapBtn').onclick = downloadSnapshot;
+    document.getElementById('fsSnapBtn').onclick = downloadSnapshot;
+    document.getElementById('fsBtn').onclick = enterFullscreen;
+    document.getElementById('fsEnterCornerBtn').onclick = enterFullscreen;
+    document.getElementById('fsExitBtn').onclick = exitFullscreen;
+    video.addEventListener('dblclick', toggleFullscreen);
+    document.addEventListener('keydown', (e) => {
+      const tag = (e.target && e.target.tagName) || '';
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+      if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if (e.key === 'Escape' && document.body.classList.contains('pseudo-fullscreen')) {
+        exitFullscreen();
+      }
+    });
+
+    document.getElementById('recBtn').onclick = async () => {
+      await fetch(isRecording ? '/record/stop' : '/record/start', { method: 'POST' });
+      refreshStatusAndCameras();
+    };
+
+    function renderAutostartUi(enabled) {
+      const chk = document.getElementById('chkAutostart');
+      const badge = document.getElementById('autostartBadge');
+      chk.checked = !!enabled;
+      badge.textContent = enabled ? 'ON' : 'OFF';
+      badge.className = enabled ? 'badge-on' : 'badge-off';
+    }
+
+    async function refreshAutostart() {
+      const chk = document.getElementById('chkAutostart');
+      if (chk.disabled) return;
+      try {
+        const res = await fetch('/system/autostart');
+        if (res.ok) {
+          const data = await res.json();
+          renderAutostartUi(!!data.enabled);
+        }
+      } catch (_) {}
+    }
+
+    document.getElementById('chkAutostart').onchange = async (e) => {
+      const chk = e.target;
+      const want = chk.checked;
+      chk.disabled = true;
+      try {
+        const res = await fetch('/system/autostart', {
+          method: 'POST',
+          headers: apiHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ enabled: want })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          renderAutostartUi(!!data.enabled);
+          const msg = data.enabled
+            ? `Auto-start ON (${data.plist_path})`
+            : 'Auto-start OFF';
+          document.getElementById('diagOut').textContent = msg;
+          showStageToast(data.enabled ? 'Auto-start switched ON' : 'Auto-start switched OFF');
+        } else {
+          renderAutostartUi(!want);
+          document.getElementById('diagOut').textContent = 'Auto-start update failed (check api_token if configured)';
+        }
+      } catch (_) {
+        renderAutostartUi(!want);
+        document.getElementById('diagOut').textContent = 'Auto-start update failed (network error)';
+      } finally {
+        chk.disabled = false;
+      }
+    };
+
+    refreshAutostart();
+    setInterval(refreshAutostart, 10000);
+
+    document.getElementById('diagBtn').onclick = async () => {
+      const res = await fetch('/diagnostics');
+      const d = await res.json();
+      document.getElementById('diagOut').textContent = d.checks
+        .map(c => `${c.ok ? 'OK' : 'WARN'} ${c.name}: ${c.status} — ${c.detail}`)
+        .join('\n');
+    };
+
+    document.getElementById('testPatBtn').onclick = async () => {
+      await fetch('/diagnostics/test-pattern', { method: 'POST' });
+      refreshStatusAndCameras();
+    };
+
+    document.getElementById('restartMacBtn').onclick = async () => {
+      if (confirm('Restart the Mac mini now?')) {
+        await fetch('/system/restart-mac', { method: 'POST', headers: apiHeaders() });
+      }
+    };
+
+    document.getElementById('shutdownMacBtn').onclick = async () => {
+      if (confirm('Shut down the Mac mini now?')) {
+        await fetch('/system/shutdown-mac', { method: 'POST', headers: apiHeaders() });
+      }
+    };
+
+    startWebRtc().catch(() => connectWsTelemetryFallback());
+    refreshStatusAndCameras();
+    setInterval(refreshStatusAndCameras, 2000);
+  </script>
+</body>
+</html>

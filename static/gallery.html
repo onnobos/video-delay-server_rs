@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Recordings &amp; Highlight Clips — Video Delay Server</title>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <header>
+    <h1>Recordings &amp; Highlight Clips</h1>
+    <nav class="nav-links">
+      <a href="/">Live Delay</a>
+      <a href="/gallery">Refresh</a>
+    </nav>
+  </header>
+
+  <main class="gallery-grid" id="gallery"></main>
+
+  <script>
+    function apiHeaders() {
+      const tok = localStorage.getItem('vds_api_token') || '';
+      return tok ? { 'Authorization': `Bearer ${tok}` } : {};
+    }
+
+    async function loadGallery() {
+      const res = await fetch('/videos');
+      const videos = await res.json();
+      const root = document.getElementById('gallery');
+      root.innerHTML = '';
+
+      if (videos.length === 0) {
+        root.innerHTML = '<p style="color:#8ea0b8;padding:16px;">No recordings or highlight clips saved yet.</p>';
+        return;
+      }
+
+      for (const v of videos) {
+        const card = document.createElement('div');
+        card.className = 'video-card';
+        const mb = (v.size / (1024 * 1024)).toFixed(2);
+        const poster = v.thumbnail_url ? `poster="${v.thumbnail_url}"` : '';
+        card.innerHTML = `
+          <video controls preload="none" ${poster} src="${v.url}"></video>
+          <div class="video-meta">
+            <div style="font-weight:600;word-break:break-all;">${v.filename}</div>
+            <div style="color:#8ea0b8;margin:4px 0 8px;">${mb} MB</div>
+            <div class="row">
+              <a href="${v.url}" download="${v.filename}" style="flex:1;text-align:center;color:#38bdf8;padding:7px;border:1px solid #243044;border-radius:7px;text-decoration:none;">Download</a>
+              <button class="danger" data-del="${v.filename}">Delete</button>
+            </div>
+          </div>
+        `;
+        card.querySelector('[data-del]').onclick = async () => {
+          if (!confirm(`Delete ${v.filename}?`)) return;
+          const delRes = await fetch(`/videos/${encodeURIComponent(v.filename)}`, {
+            method: 'DELETE',
+            headers: apiHeaders()
+          });
+          if (delRes.ok) loadGallery();
+          else alert('Delete failed (check api_token if configured)');
+        };
+        root.appendChild(card);
+      }
+    }
+
+    loadGallery();
+  </script>
+</body>
+</html>
