@@ -4,16 +4,22 @@ import VideoToolbox
 import CoreVideo
 import CoreMedia
 import CoreImage
+import Vision
 
 private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     static let shared = CaptureController()
 
     private let queue = DispatchQueue(label: "vds.capture.queue", qos: .userInteractive)
     private let rawTapQueue = DispatchQueue(label: "vds.rawtap.queue", qos: .utility)
+    private let visionQueue = DispatchQueue(label: "vds.vision.queue", qos: .userInitiated)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let rawTapStateLock = NSLock()
     private var rawTapBusy = false
     private var rawTapBuffer = [UInt8](repeating: 0, count: 640 * 360 * 4)
+
+    private let visionStateLock = NSLock()
+    private var visionEnabled = false
+    private var visionBusy = false
 
     private var session: AVCaptureSession?
     private var vtSession: VTCompressionSession?
@@ -31,6 +37,18 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
     private var ctx: UnsafeMutableRawPointer?
     private var onEncoded: VdsEncodedCallback?
     private var onRawTap: VdsRawTapCallback?
+    private var onVision: VdsVisionCallback?
+
+    private var hotplugCtx: UnsafeMutableRawPointer?
+    private var onHotplug: VdsHotplugCallback?
+    private var observersRegistered = false
+
+    private static let cocoJoints: [VNHumanBodyPoseObservation.JointName] = [
+        .nose, .leftEye, .rightEye, .leftEar, .rightEar,
+        .leftShoulder, .rightShoulder, .leftElbow, .rightElbow,
+        .leftWrist, .rightWrist, .leftHip, .rightHip,
+        .leftKnee, .rightKnee, .leftAnkle, .rightAnkle
+    ]
 
     static func discoverDevices() -> [(device: AVCaptureDevice, type: String)] {
         var out: [(AVCaptureDevice, String)] = []
@@ -62,10 +80,33 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
         return out.sorted { $0.0.uniqueID < $1.0.uniqueID }
     }
 
+    func setVisionEnabled(_ enabled: Bool) {
+        visionStateLock.lock()
+        visionEnabled = enabled
+        visionStateLock.unlock()
+    }
+
+    func registerHotplug(ctx: UnsafeMutableRawPointer?, cb: VdsHotplugCallback?) {
+        self.hotplugCtx = ctx
+        self.onHotplug = cb
+        if !observersRegistered {
+            observersRegistered = true
+            let nc = NotificationCenter.default
+            nc.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: nil) { [weak self] _ in
+                guard let self, let cb = self.onHotplug else { return }
+                cb(self.hotplugCtx, true)
+            }
+            nc.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: nil) { [weak self] _ in
+                guard let self, let cb = self.onHotplug else { return }
+                cb(self.hotplugCtx, false)
+            }
+        }
+    }
+
     func start(
         uniqueID: String, width: UInt32, height: UInt32, fps: UInt32,
         bitrate: UInt32, gop: UInt32, rawStride: UInt32,
-        ctx: UnsafeMutableRawPointer?, encCb: VdsEncodedCallback?, rawCb: VdsRawTapCallback?
+        ctx: UnsafeMutableRawPointer?, encCb: VdsEncodedCallback?, rawCb: VdsRawTapCallback?, visCb: VdsVisionCallback?
     ) -> String? {
         stop()
         let devices = Self.discoverDevices()
@@ -81,6 +122,7 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
         self.ctx = ctx
         self.onEncoded = encCb
         self.onRawTap = rawCb
+        self.onVision = visCb
         self.seq = 0
         self.rawCapCount = 0
         self.lastSubmittedPtsUs = -1
@@ -166,6 +208,7 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
         session = nil
         queue.sync {}
         rawTapQueue.sync {}
+        visionQueue.sync {}
         if let vt = vtSession {
             VTCompressionSessionCompleteFrames(vt, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(vt)
@@ -174,6 +217,7 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
         ctx = nil
         onEncoded = nil
         onRawTap = nil
+        onVision = nil
     }
 
     func requestIDR() { queue.async { self.forceNextIdr = true } }
@@ -246,8 +290,18 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
             return
         }
 
-        if rawTapStride > 0, let rawCb = onRawTap, (seq % UInt64(rawTapStride) == 0) {
+        let stride = max(UInt64(1), UInt64(rawTapStride))
+        if rawTapStride > 0, let rawCb = onRawTap, (seq % stride == 0) {
             scheduleDownscaledRawTap(pb: pb, seq: seq, ptsUs: ptsUs, luma: luma, cb: rawCb)
+        }
+
+        if let visCb = onVision, (seq % max(UInt64(3), stride) == 0) {
+            visionStateLock.lock()
+            let wantVision = visionEnabled
+            visionStateLock.unlock()
+            if wantVision {
+                scheduleVisionDetection(pb: pb, seq: seq, cb: visCb)
+            }
         }
     }
 
@@ -301,6 +355,87 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
             )
             self.rawTapBuffer.withUnsafeBufferPointer { ptr in
                 cb(currentCtx, seq, ptsUs, UInt32(tw), UInt32(th), ptr.baseAddress, UInt32(self.rawTapBuffer.count), luma)
+            }
+        }
+    }
+
+    private func scheduleVisionDetection(pb: CVPixelBuffer, seq: UInt64, cb: VdsVisionCallback) {
+        visionStateLock.lock()
+        if visionBusy {
+            visionStateLock.unlock()
+            return
+        }
+        visionBusy = true
+        visionStateLock.unlock()
+
+        visionQueue.async { [weak self] in
+            guard let self else { return }
+            defer {
+                self.visionStateLock.lock()
+                self.visionBusy = false
+                self.visionStateLock.unlock()
+            }
+            guard let currentCtx = self.ctx else { return }
+
+            let poseReq = VNDetectHumanBodyPoseRequest()
+            let rectReq = VNDetectHumanRectanglesRequest()
+            rectReq.upperBodyOnly = false
+            let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: .up, options: [:])
+            do {
+                try handler.perform([poseReq, rectReq])
+            } catch {
+                return
+            }
+
+            var boxes: [[String: Any]] = []
+            if let rects = rectReq.results {
+                for r in rects {
+                    let b = r.boundingBox
+                    boxes.append([
+                        "label": "person",
+                        "confidence": r.confidence,
+                        "x": Double(b.origin.x),
+                        "y": Double(1.0 - b.origin.y - b.size.height),
+                        "w": Double(b.size.width),
+                        "h": Double(b.size.height),
+                        "color": "#22c55e"
+                    ])
+                }
+            }
+
+            var skeletons: [[String: Any]] = []
+            if let poses = poseReq.results {
+                for (idx, obs) in poses.enumerated() {
+                    guard let pts = try? obs.recognizedPoints(.all) else { continue }
+                    var kps: [[Double]] = []
+                    for jn in Self.cocoJoints {
+                        if let pt = pts[jn] {
+                            kps.append([Double(pt.location.x), Double(1.0 - pt.location.y), Double(pt.confidence)])
+                        } else {
+                            kps.append([0.0, 0.0, 0.0])
+                        }
+                    }
+                    skeletons.append([
+                        "id": idx + 1,
+                        "keypoints": kps
+                    ])
+                }
+            }
+
+            if boxes.isEmpty && skeletons.isEmpty {
+                return
+            }
+
+            let payload: [String: Any] = [
+                "source_plugin": "vision_ane",
+                "boxes": boxes,
+                "skeletons": skeletons
+            ]
+            guard let data = try? JSONSerialization.data(withJSONObject: payload) else { return }
+            data.withUnsafeBytes { buf in
+                if let base = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                    cb(currentCtx, seq, base, UInt32(data.count))
+                }
             }
         }
     }
@@ -400,13 +535,14 @@ public func vds_capture_start(
     device_unique_id: UnsafePointer<CChar>?, width: UInt32, height: UInt32, fps: UInt32,
     bitrate_bps: UInt32, gop_frames: UInt32, raw_tap_stride: UInt32,
     ctx: UnsafeMutableRawPointer?, on_encoded: VdsEncodedCallback?, on_raw_tap: VdsRawTapCallback?,
+    on_vision: VdsVisionCallback?,
     out_name_buf: UnsafeMutablePointer<CChar>?, out_name_cap: Int32
 ) -> Bool {
     guard let device_unique_id, let uid = String(validatingUTF8: device_unique_id) else { return false }
     guard let name = CaptureController.shared.start(
         uniqueID: uid, width: width, height: height, fps: fps,
         bitrate: bitrate_bps, gop: gop_frames, rawStride: raw_tap_stride,
-        ctx: ctx, encCb: on_encoded, rawCb: on_raw_tap
+        ctx: ctx, encCb: on_encoded, rawCb: on_raw_tap, visCb: on_vision
     ) else { return false }
     if let buf = out_name_buf, out_name_cap > 0 {
         _ = name.withCString { strncpy(buf, $0, Int(out_name_cap) - 1) }
@@ -420,3 +556,11 @@ public func vds_capture_stop() { CaptureController.shared.stop() }
 
 @_cdecl("vds_capture_force_idr")
 public func vds_capture_force_idr() { CaptureController.shared.requestIDR() }
+
+@_cdecl("vds_set_vision_enabled")
+public func vds_set_vision_enabled(enabled: Bool) { CaptureController.shared.setVisionEnabled(enabled) }
+
+@_cdecl("vds_set_hotplug_callback")
+public func vds_set_hotplug_callback(ctx: UnsafeMutableRawPointer?, cb: VdsHotplugCallback?) {
+    CaptureController.shared.registerHotplug(ctx: ctx, cb: cb)
+}

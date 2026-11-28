@@ -1,7 +1,8 @@
 use bytes::Bytes;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use video_delay_server::pipeline::ring_buffer::{
-    CvOverlayPayload, EncodedFrame, GopRingBuffer, OverlayBox,
+    CvOverlayPayload, EncodedFrame, GopRingBuffer, OverlayBox, ViewerCursor, ViewerMode,
 };
 
 fn make_frame(seq: u64, pts_us: i64, is_keyframe: bool, payload_len: usize) -> Arc<EncodedFrame> {
@@ -139,4 +140,43 @@ fn export_last_seconds_starts_on_idr() {
     assert!(slice[0].is_keyframe);
     assert!(slice[0].sps.is_some());
     assert!(slice[0].pps.is_some());
+}
+
+#[test]
+fn per_viewer_dvr_seek_slowmo_and_window_export() {
+    let mut rb = GopRingBuffer::new(2, 3600, 64 * 1024 * 1024);
+    for seq in 1..=180 {
+        let is_idr = (seq - 1) % 15 == 0;
+        rb.push(make_frame(seq, (seq as i64 - 1) * 33_333, is_idr, 128));
+    }
+
+    let pf = rb.step_playhead().unwrap();
+    assert_eq!(pf.duration_us, 33_333);
+
+    // Seek backward 3s from seq 120 -> snaps cleanly to IDR
+    let mut cursor = ViewerCursor::new();
+    let seeked = rb.seek_viewer_relative(&mut cursor, -3, 120).expect("seeked IDR");
+    assert!(seeked.frame.is_keyframe);
+    assert!(seeked.frame.seq < 120);
+    assert_eq!(cursor.mode, ViewerMode::Playback { speed: 1.0 });
+
+    // Switch to 0.25x slow-motion -> scaled duration should be ~133ms (>100ms)
+    cursor.mode = ViewerMode::Playback { speed: 0.25 };
+    cursor.last_step_instant = Instant::now() - Duration::from_millis(200);
+    let slow_frame = rb.step_viewer(&mut cursor).expect("0.25x slow-mo frame");
+    assert!(slow_frame.duration_us >= 120_000);
+
+    // Step backward 1 frame -> returns enclosing GOP ending on target_seq and pauses
+    let seq_before = cursor.current_seq;
+    let step_back = rb.step_viewer_frames(&mut cursor, -1, seq_before);
+    assert!(!step_back.is_empty());
+    assert!(step_back[0].frame.is_keyframe);
+    assert_eq!(cursor.mode, ViewerMode::Paused);
+    assert_eq!(cursor.current_seq, seq_before - 1);
+
+    // Export window ending at seq 90 for 2s -> ends at seq 90 and starts on IDR
+    let win = rb.export_window(Some(90), 2);
+    assert!(!win.is_empty());
+    assert!(win[0].is_keyframe);
+    assert_eq!(win.last().unwrap().seq, 90);
 }

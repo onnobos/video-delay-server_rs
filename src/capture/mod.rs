@@ -57,9 +57,12 @@ pub trait CaptureBackend: Send + Sync {
         raw_tap_stride: u32,
         on_encoded: Box<dyn Fn(EncodedPacket) + Send + Sync>,
         on_raw_tap: Box<dyn Fn(RawTapFrame) + Send + Sync>,
+        on_vision: Box<dyn Fn(u64, String) + Send + Sync>,
     ) -> Result<String, String>;
     fn stop(&self);
     fn force_idr(&self);
+    fn set_vision_enabled(&self, _enabled: bool) {}
+    fn set_hotplug_callback(&self, _cb: Box<dyn Fn(bool) + Send + Sync>) {}
 }
 
 /// Converts length-prefixed AVCC NALUs into Annex-B (`00 00 00 01` start codes).

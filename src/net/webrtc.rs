@@ -1,17 +1,18 @@
-use crate::pipeline::metrics::MetricsTracker;
-use crate::pipeline::ring_buffer::PlayheadFrame;
-use parking_lot::RwLock;
+use crate::pipeline::ring_buffer::{PlayheadFrame, ViewerCursor, ViewerMode};
+use crate::pipeline::StreamManager;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264};
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
+use webrtc::data_channel::data_channel_message::DataChannelMessage;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_server::RTCIceServer;
 use webrtc::interceptor::registry::Registry;
@@ -43,6 +44,44 @@ pub struct SdpAnswerResponse {
     pub sdp_type: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd")]
+enum InboundDvrCommand {
+    #[serde(rename = "set_speed")]
+    SetSpeed { speed: f32 },
+    #[serde(rename = "seek")]
+    Seek { delta_seconds: i32 },
+    #[serde(rename = "step")]
+    Step { frames: i32 },
+    #[serde(rename = "pause")]
+    Pause,
+    #[serde(rename = "resume")]
+    Resume,
+    #[serde(rename = "follow_live")]
+    FollowLive,
+}
+
+#[derive(Debug, Serialize)]
+struct DvrTelemetryMessage {
+    seq: u64,
+    capture_unix_ms: u64,
+    fps: f32,
+    camera_name: String,
+    delay_seconds: u32,
+    buffering: bool,
+    buffered_seconds: f32,
+    paused: bool,
+    show_timestamp: bool,
+    show_fps: bool,
+    show_camera_name: bool,
+    show_cv_overlays: bool,
+    viewer_mode: &'static str,
+    viewer_speed: f32,
+    viewer_offset_seconds: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cv: Option<crate::pipeline::ring_buffer::CvOverlayPayload>,
+}
+
 struct PeerEntry {
     pc: Arc<RTCPeerConnection>,
     disconnected_since: Option<Instant>,
@@ -72,7 +111,6 @@ impl WebRtcHub {
             },
         ];
 
-        // Register Constrained Baseline (42e01f) and Baseline (42001f) for universal browser matching
         for (idx, fmtp) in [
             "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
             "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
@@ -184,21 +222,36 @@ impl WebRtcHub {
     pub async fn handle_offer(
         self: &Arc<Self>,
         offer_req: SdpOfferRequest,
-        playhead_rx: broadcast::Receiver<Arc<PlayheadFrame>>,
-        telemetry_tx: broadcast::Sender<Arc<String>>,
-        metrics: Arc<MetricsTracker>,
+        stream: Arc<StreamManager>,
     ) -> Result<SdpAnswerResponse, String> {
-        let rtc_config = RTCConfiguration {
-            ice_servers: vec![RTCIceServer {
-                urls: vec!["stun:stun.l.google.com:19302".to_owned()],
+        if !offer_req.sdp_type.eq_ignore_ascii_case("offer") {
+            return Err(format!("Expected SDP type 'offer', got '{}'", offer_req.sdp_type));
+        }
+        let offer = RTCSessionDescription::offer(offer_req.sdp)
+            .map_err(|e| format!("Invalid SDP offer: {e}"))?;
+
+        let cfg = stream.config_snapshot();
+        let ice_servers: Vec<RTCIceServer> = cfg
+            .ice_servers
+            .iter()
+            .filter(|s| !s.trim().is_empty())
+            .map(|u| RTCIceServer {
+                urls: vec![u.trim().to_string()],
                 ..Default::default()
-            }],
-            ..Default::default()
+            })
+            .collect();
+        let gather_timeout = if ice_servers.is_empty() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(4)
         };
 
         let pc = Arc::new(
             self.api
-                .new_peer_connection(rtc_config)
+                .new_peer_connection(RTCConfiguration {
+                    ice_servers,
+                    ..Default::default()
+                })
                 .await
                 .map_err(|e| format!("Failed creating RTCPeerConnection: {e}"))?,
         );
@@ -206,6 +259,9 @@ impl WebRtcHub {
         let peer_id = Uuid::new_v4();
         let closed_flag = Arc::new(AtomicBool::new(false));
         let awaiting_keyframe = Arc::new(AtomicBool::new(true));
+        let cursor = Arc::new(Mutex::new(ViewerCursor::new()));
+        let dvr_notify = Arc::new(Notify::new());
+        let dc_slot: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
 
         let video_track = Arc::new(TrackLocalStaticSample::new(
             RTCRtpCodecCapability {
@@ -226,8 +282,8 @@ impl WebRtcHub {
             .await
             .map_err(|e| format!("Failed adding H264 track: {e}"))?;
 
-        // Drain inbound RTCP and trigger IDR re-sync on PLI/FIR without disturbing live capture
         let kf_for_rtcp = Arc::clone(&awaiting_keyframe);
+        let cursor_for_rtcp = Arc::clone(&cursor);
         let closed_for_rtcp = Arc::clone(&closed_flag);
         tokio::spawn(async move {
             while !closed_for_rtcp.load(Ordering::Relaxed) {
@@ -238,6 +294,7 @@ impl WebRtcHub {
                                 || pkt.as_any().downcast_ref::<FullIntraRequest>().is_some()
                             {
                                 kf_for_rtcp.store(true, Ordering::Relaxed);
+                                cursor_for_rtcp.lock().awaiting_keyframe = true;
                             }
                         }
                     }
@@ -246,24 +303,37 @@ impl WebRtcHub {
             }
         });
 
-        // Accept browser-created "telemetry" DataChannel
+        // Accept browser-created "telemetry" DataChannel for outbound metadata + inbound DVR commands
         let closed_for_dc = Arc::clone(&closed_flag);
+        let cursor_for_dc = Arc::clone(&cursor);
+        let notify_for_dc = Arc::clone(&dvr_notify);
+        let dc_slot_for_dc = Arc::clone(&dc_slot);
+        let stream_for_dc = Arc::clone(&stream);
+        let track_for_dc = Arc::clone(&video_track);
+        let kf_for_dc = Arc::clone(&awaiting_keyframe);
+
         pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
-            let label = dc.label().to_owned();
-            if label != "telemetry" {
+            if dc.label() != "telemetry" {
                 return Box::pin(async {});
             }
-            let mut rx = telemetry_tx.subscribe();
+            *dc_slot_for_dc.lock() = Some(Arc::clone(&dc));
+
+            let mut rx = stream_for_dc.telemetry_sender().subscribe();
             let dc_closed = Arc::clone(&closed_for_dc);
             let dc_open = Arc::clone(&dc);
+            let cursor_for_shared_dc = Arc::clone(&cursor_for_dc);
+
             dc.on_open(Box::new(move || {
                 let dc_sender = Arc::clone(&dc_open);
                 let stop_flag = Arc::clone(&dc_closed);
+                let cursor_ref = Arc::clone(&cursor_for_shared_dc);
                 Box::pin(async move {
                     while !stop_flag.load(Ordering::Relaxed) {
                         match rx.recv().await {
                             Ok(json) => {
-                                if dc_sender.send_text(json.as_str()).await.is_err() {
+                                if cursor_ref.lock().mode == ViewerMode::FollowShared
+                                    && dc_sender.send_text(json.as_str()).await.is_err()
+                                {
                                     break;
                                 }
                             }
@@ -273,10 +343,99 @@ impl WebRtcHub {
                     }
                 })
             }));
+
+            let cursor_msg = Arc::clone(&cursor_for_dc);
+            let notify_msg = Arc::clone(&notify_for_dc);
+            let stream_msg = Arc::clone(&stream_for_dc);
+            let track_msg = Arc::clone(&track_for_dc);
+            let dc_reply = Arc::clone(&dc);
+            let kf_msg = Arc::clone(&kf_for_dc);
+
+            dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                let cursor_inner = Arc::clone(&cursor_msg);
+                let notify_inner = Arc::clone(&notify_msg);
+                let stream_inner = Arc::clone(&stream_msg);
+                let track_inner = Arc::clone(&track_msg);
+                let dc_inner = Arc::clone(&dc_reply);
+                let kf_inner = Arc::clone(&kf_msg);
+
+                Box::pin(async move {
+                    let Ok(txt) = std::str::from_utf8(&msg.data) else {
+                        return;
+                    };
+                    let Ok(cmd) = serde_json::from_str::<InboundDvrCommand>(txt) else {
+                        return;
+                    };
+                    let rb_arc = stream_inner.ring_buffer();
+                    let mut immediate_frames: Vec<PlayheadFrame> = Vec::new();
+
+                    {
+                        let rb = rb_arc.read();
+                        let shared_seq = rb.last_emitted_seq();
+                        let mut cur = cursor_inner.lock();
+                        match cmd {
+                            InboundDvrCommand::FollowLive => {
+                                cur.mode = ViewerMode::FollowShared;
+                                cur.current_seq = 0;
+                                cur.awaiting_keyframe = true;
+                                kf_inner.store(true, Ordering::Relaxed);
+                            }
+                            InboundDvrCommand::Pause => {
+                                if cur.current_seq == 0 {
+                                    cur.current_seq = shared_seq;
+                                }
+                                cur.mode = ViewerMode::Paused;
+                            }
+                            InboundDvrCommand::Resume => {
+                                if cur.current_seq == 0 {
+                                    cur.current_seq = shared_seq;
+                                }
+                                cur.mode = ViewerMode::Playback { speed: 1.0 };
+                                cur.last_step_instant = Instant::now();
+                            }
+                            InboundDvrCommand::SetSpeed { speed } => {
+                                if cur.current_seq == 0 {
+                                    cur.current_seq = shared_seq;
+                                }
+                                if speed <= 0.0 {
+                                    cur.mode = ViewerMode::Paused;
+                                } else {
+                                    cur.mode = ViewerMode::Playback {
+                                        speed: speed.clamp(0.1, 4.0),
+                                    };
+                                    cur.last_step_instant = Instant::now();
+                                }
+                            }
+                            InboundDvrCommand::Seek { delta_seconds } => {
+                                if let Some(pf) =
+                                    rb.seek_viewer_relative(&mut cur, delta_seconds, shared_seq)
+                                {
+                                    immediate_frames.push(pf);
+                                }
+                            }
+                            InboundDvrCommand::Step { frames } => {
+                                immediate_frames =
+                                    rb.step_viewer_frames(&mut cur, frames, shared_seq);
+                            }
+                        }
+                    }
+
+                    for pf in immediate_frames {
+                        let sample = Sample {
+                            data: pf.annexb_data.clone(),
+                            duration: Duration::from_micros(pf.duration_us.max(5_000)),
+                            ..Default::default()
+                        };
+                        let _ = track_inner.write_sample(&sample).await;
+                        send_dvr_telemetry(&dc_inner, &stream_inner, &cursor_inner, &pf).await;
+                    }
+                    notify_inner.notify_one();
+                })
+            }));
+
             Box::pin(async {})
         }));
 
-        // Track connection state & cleanup immediately on close/fail
         let peers_map = Arc::clone(&self.peers);
         let closed_for_state = Arc::clone(&closed_flag);
         let pc_for_state = Arc::downgrade(&pc);
@@ -308,12 +467,6 @@ impl WebRtcHub {
             })
         }));
 
-        if !offer_req.sdp_type.eq_ignore_ascii_case("offer") {
-            return Err(format!("Expected SDP type 'offer', got '{}'", offer_req.sdp_type));
-        }
-        let offer = RTCSessionDescription::offer(offer_req.sdp)
-            .map_err(|e| format!("Invalid SDP offer: {e}"))?;
-
         pc.set_remote_description(offer)
             .await
             .map_err(|e| format!("set_remote_description failed: {e}"))?;
@@ -327,7 +480,7 @@ impl WebRtcHub {
         pc.set_local_description(answer)
             .await
             .map_err(|e| format!("set_local_description failed: {e}"))?;
-        let _ = tokio::time::timeout(Duration::from_secs(4), gather_complete.recv()).await;
+        let _ = tokio::time::timeout(gather_timeout, gather_complete.recv()).await;
 
         let local_sdp = pc
             .local_description()
@@ -343,35 +496,80 @@ impl WebRtcHub {
             },
         );
 
-        // Spawn per-peer zero-copy video sample writer
-        let mut rx = playhead_rx;
+        // Spawn per-peer media fan-out + independent DVR playback loop
+        let mut rx = stream.subscribe_playhead();
         let kf_flag = Arc::clone(&awaiting_keyframe);
         let closed_for_media = Arc::clone(&closed_flag);
+        let metrics = stream.metrics();
+        let stream_for_media = Arc::clone(&stream);
+
         tokio::spawn(async move {
+            let mut dvr_tick = tokio::time::interval(Duration::from_millis(8));
+            dvr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
             while !closed_for_media.load(Ordering::Relaxed) {
-                match rx.recv().await {
-                    Ok(playhead) => {
-                        if kf_flag.load(Ordering::Relaxed) {
-                            if !playhead.frame.is_keyframe {
-                                continue;
+                tokio::select! {
+                    msg = rx.recv() => {
+                        match msg {
+                            Ok(playhead) => {
+                                let is_follow = cursor.lock().mode == ViewerMode::FollowShared;
+                                if !is_follow {
+                                    continue;
+                                }
+                                if kf_flag.load(Ordering::Relaxed) {
+                                    if !playhead.frame.is_keyframe {
+                                        continue;
+                                    }
+                                    kf_flag.store(false, Ordering::Relaxed);
+                                }
+                                cursor.lock().current_seq = playhead.frame.seq;
+                                let sample = Sample {
+                                    data: playhead.annexb_data.clone(),
+                                    duration: Duration::from_micros(playhead.duration_us.max(5_000)),
+                                    ..Default::default()
+                                };
+                                if video_track.write_sample(&sample).await.is_err() {
+                                    break;
+                                }
+                                metrics.record_rtc();
                             }
-                            kf_flag.store(false, Ordering::Relaxed);
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                kf_flag.store(true, Ordering::Relaxed);
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
-                        let fps = playhead.frame.measured_fps.max(5.0);
-                        let sample = Sample {
-                            data: playhead.annexb_data.clone(),
-                            duration: Duration::from_secs_f32(1.0 / fps),
-                            ..Default::default()
+                    }
+                    _ = dvr_tick.tick() => {
+                        let next_dvr = {
+                            let mode = cursor.lock().mode;
+                            if mode == ViewerMode::FollowShared {
+                                None
+                            } else {
+                                let rb_arc = stream_for_media.ring_buffer();
+                                let rb = rb_arc.read();
+                                let mut cur = cursor.lock();
+                                rb.step_viewer(&mut cur)
+                            }
                         };
-                        if video_track.write_sample(&sample).await.is_err() {
-                            break;
+                        if let Some(pf) = next_dvr {
+                            let sample = Sample {
+                                data: pf.annexb_data.clone(),
+                                duration: Duration::from_micros(pf.duration_us.max(5_000)),
+                                ..Default::default()
+                            };
+                            if video_track.write_sample(&sample).await.is_err() {
+                                break;
+                            }
+                            metrics.record_rtc();
+                            let dc_opt = dc_slot.lock().clone();
+                            if let Some(dc) = dc_opt {
+                                send_dvr_telemetry(&dc, &stream_for_media, &cursor, &pf).await;
+                            }
                         }
-                        metrics.record_rtc();
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        kf_flag.store(true, Ordering::Relaxed);
+                    _ = dvr_notify.notified() => {
+                        // Immediate wake when DVR state transitions
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
         });
@@ -380,5 +578,45 @@ impl WebRtcHub {
             sdp: local_sdp.sdp,
             sdp_type: "answer".to_string(),
         })
+    }
+}
+
+async fn send_dvr_telemetry(
+    dc: &RTCDataChannel,
+    stream: &StreamManager,
+    cursor: &Mutex<ViewerCursor>,
+    pf: &PlayheadFrame,
+) {
+    let cfg = stream.config_snapshot();
+    let offset = stream.ring_buffer().read().offset_seconds_for_seq(pf.frame.seq);
+    let (mode_str, speed, paused) = match cursor.lock().mode {
+        ViewerMode::FollowShared => ("follow", 1.0, false),
+        ViewerMode::Paused => ("paused", 0.0, true),
+        ViewerMode::Playback { speed } => ("dvr", speed, false),
+    };
+    let msg = DvrTelemetryMessage {
+        seq: pf.frame.seq,
+        capture_unix_ms: pf.frame.capture_unix_ms,
+        fps: pf.frame.measured_fps,
+        camera_name: pf.frame.camera_name.to_string(),
+        delay_seconds: cfg.delay.delay_seconds,
+        buffering: pf.buffering,
+        buffered_seconds: (pf.buffered_seconds * 10.0).round() / 10.0,
+        paused,
+        show_timestamp: cfg.overlays.show_timestamp,
+        show_fps: cfg.overlays.show_fps,
+        show_camera_name: cfg.overlays.show_camera_name,
+        show_cv_overlays: cfg.overlays.show_cv_overlays,
+        viewer_mode: mode_str,
+        viewer_speed: speed,
+        viewer_offset_seconds: (offset * 10.0).round() / 10.0,
+        cv: if cfg.overlays.show_cv_overlays {
+            pf.cv_overlay.as_deref().cloned()
+        } else {
+            None
+        },
+    };
+    if let Ok(json) = serde_json::to_string(&msg) {
+        let _ = dc.send_text(&json).await;
     }
 }

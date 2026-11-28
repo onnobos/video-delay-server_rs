@@ -92,14 +92,38 @@ impl Default for RecordingConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct VisionAneConfig {
+    pub enabled: bool,
+    pub auto_clip_enabled: bool,
+    pub motion_threshold: f32,
+    pub cooldown_seconds: u64,
+    pub clip_seconds: u32,
+}
+
+impl Default for VisionAneConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_clip_enabled: false,
+            motion_threshold: 0.08,
+            cooldown_seconds: 15,
+            clip_seconds: 15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub host: String,
     pub port: u16,
     pub api_token: String,
+    pub ice_servers: Vec<String>,
     pub capture: CaptureConfig,
     pub delay: DelayConfig,
     pub overlays: OverlayConfig,
     pub recording: RecordingConfig,
+    pub vision_ane: VisionAneConfig,
 }
 
 impl Default for AppConfig {
@@ -108,10 +132,12 @@ impl Default for AppConfig {
             host: "0.0.0.0".to_string(),
             port: 8001,
             api_token: String::new(),
+            ice_servers: Vec::new(),
             capture: CaptureConfig::default(),
             delay: DelayConfig::default(),
             overlays: OverlayConfig::default(),
             recording: RecordingConfig::default(),
+            vision_ane: VisionAneConfig::default(),
         }
     }
 }

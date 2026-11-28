@@ -20,7 +20,7 @@ use serde::Serialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, Mutex as AsyncMutex};
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,6 +87,8 @@ pub struct StreamManager {
     active_cam_arc: RwLock<Arc<str>>,
     peer_count_fn: RwLock<Option<Arc<dyn Fn() -> usize + Send + Sync>>>,
     ticker_started: AtomicBool,
+    last_capture_at: Arc<RwLock<Instant>>,
+    hotplug_dirty: AtomicBool,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -110,6 +112,7 @@ impl CaptureBackend for DummyCaptureBackend {
         _raw_tap_stride: u32,
         _on_encoded: Box<dyn Fn(EncodedPacket) + Send + Sync>,
         _on_raw_tap: Box<dyn Fn(RawTapFrame) + Send + Sync>,
+        _on_vision: Box<dyn Fn(u64, String) + Send + Sync>,
     ) -> Result<String, String> {
         Err("Native capture backend unavailable on non-macOS host".into())
     }
@@ -158,10 +161,30 @@ impl StreamManager {
             active_cam_arc: RwLock::new(Arc::from("None")),
             peer_count_fn: RwLock::new(None),
             ticker_started: AtomicBool::new(false),
+            last_capture_at: Arc::new(RwLock::new(Instant::now())),
+            hotplug_dirty: AtomicBool::new(false),
         });
 
         mgr.spawn_plugin_command_loop(cmd_rx);
         mgr
+    }
+
+    pub fn backend(&self) -> Arc<dyn CaptureBackend> {
+        Arc::clone(&self.backend)
+    }
+
+    pub fn ring_buffer(&self) -> Arc<RwLock<GopRingBuffer>> {
+        Arc::clone(&self.ring_buffer)
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.streaming.load(Ordering::Relaxed)
+    }
+
+    pub fn notify_hotplug(&self, connected: bool) {
+        if connected && self.running.load(Ordering::Relaxed) && self.streaming.load(Ordering::Relaxed) {
+            self.hotplug_dirty.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn set_peer_count_provider(&self, f: Arc<dyn Fn() -> usize + Send + Sync>) {
@@ -221,13 +244,34 @@ impl StreamManager {
         let mgr = Arc::clone(self);
         tokio::spawn(async move {
             let mut hold_tick_counter: u32 = 0;
+            let mut active_fps = mgr.config.read().capture.fps.max(5);
+            let mut ticker = tokio::time::interval(Duration::from_secs_f64(1.0 / active_fps as f64));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_recover_attempt = Instant::now() - Duration::from_secs(10);
+
             loop {
-                let fps = mgr.config.read().capture.fps.max(5);
-                let interval = Duration::from_secs_f64(1.0 / fps as f64);
-                tokio::time::sleep(interval).await;
+                let desired_fps = mgr.config.read().capture.fps.max(5);
+                if desired_fps != active_fps {
+                    active_fps = desired_fps;
+                    ticker = tokio::time::interval(Duration::from_secs_f64(1.0 / active_fps as f64));
+                    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                }
+                ticker.tick().await;
 
                 if !mgr.running.load(Ordering::Relaxed) || !mgr.streaming.load(Ordering::Relaxed) {
                     continue;
+                }
+
+                // Hot-plug / zero-FPS watchdog recovery (5s cooldown)
+                let stalled = mgr.last_capture_at.read().elapsed() > Duration::from_secs(3);
+                let hotplug = mgr.hotplug_dirty.swap(false, Ordering::Relaxed);
+                if (stalled || hotplug) && last_recover_attempt.elapsed() >= Duration::from_secs(5) {
+                    last_recover_attempt = Instant::now();
+                    if !mgr.test_pattern_active.load(Ordering::Relaxed) || hotplug {
+                        tracing::warn!("Capture watchdog triggered recovery (stalled={stalled}, hotplug={hotplug})");
+                        let _ = mgr.start_server_capture(false).await;
+                        continue;
+                    }
                 }
 
                 let playhead_opt = mgr.ring_buffer.write().step_playhead();
@@ -240,7 +284,7 @@ impl StreamManager {
                 hold_tick_counter = hold_tick_counter.wrapping_add(1);
                 let should_emit_video = if paused {
                     // When paused, emit frame-hold telemetry at ~2 Hz without advancing timeline
-                    hold_tick_counter.is_multiple_of((fps / 2).max(1))
+                    hold_tick_counter.is_multiple_of((active_fps / 2).max(1))
                 } else {
                     true
                 };
@@ -333,8 +377,11 @@ impl StreamManager {
         let rb = Arc::clone(&self.ring_buffer);
         let metrics = Arc::clone(&self.metrics);
         let cam_for_cb = Arc::clone(&cam_arc);
+        *self.last_capture_at.write() = Instant::now();
+        let last_cap_cb = Arc::clone(&self.last_capture_at);
 
         let on_encoded: Box<dyn Fn(EncodedPacket) + Send + Sync> = Box::new(move |pkt| {
+            *last_cap_cb.write() = Instant::now();
             metrics.record_capture(pkt.luma_mean, pkt.frame_hash);
             let measured_fps = metrics.summary().cap_fps;
             let frame = Arc::new(EncodedFrame {
@@ -359,6 +406,13 @@ impl StreamManager {
             pm.dispatch_raw(Arc::new(raw));
         });
 
+        let pm_vis = Arc::clone(&self.plugin_manager);
+        let on_vision: Box<dyn Fn(u64, String) + Send + Sync> = Box::new(move |seq, json| {
+            if let Some(vis) = pm_vis.vision_ane() {
+                vis.ingest_vision_json(seq, &json);
+            }
+        });
+
         match self.backend.start(
             &selected.unique_id,
             cfg.capture.width,
@@ -369,6 +423,7 @@ impl StreamManager {
             cfg.capture.raw_tap_stride,
             on_encoded,
             on_raw_tap,
+            on_vision,
         ) {
             Ok(resolved_name) => {
                 *self.active_cam_name.write() = resolved_name.clone();
@@ -394,7 +449,10 @@ impl StreamManager {
 
         let rb = Arc::clone(&self.ring_buffer);
         let metrics = Arc::clone(&self.metrics);
+        *self.last_capture_at.write() = Instant::now();
+        let last_cap_tp = Arc::clone(&self.last_capture_at);
         let on_encoded: Arc<dyn Fn(EncodedPacket) + Send + Sync> = Arc::new(move |pkt| {
+            *last_cap_tp.write() = Instant::now();
             metrics.record_capture(pkt.luma_mean, pkt.frame_hash);
             let measured_fps = metrics.summary().cap_fps;
             let frame = Arc::new(EncodedFrame {
@@ -552,7 +610,15 @@ impl StreamManager {
     }
 
     pub async fn export_clip(&self, seconds: u32) -> Result<ClipExportInfo, String> {
-        let frames = self.ring_buffer.read().export_last_seconds(seconds);
+        self.export_clip_at(None, seconds).await
+    }
+
+    pub async fn export_clip_at(
+        &self,
+        end_seq: Option<u64>,
+        seconds: u32,
+    ) -> Result<ClipExportInfo, String> {
+        let frames = self.ring_buffer.read().export_window(end_seq, seconds);
         let cfg = self.config.read().clone();
         let rec_dir = cfg.recording.recordings_dir.clone();
         let thumb_dir = cfg.recording.thumbnails_dir.clone();

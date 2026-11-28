@@ -80,7 +80,7 @@ async fn main() {
 
     #[cfg(feature = "plugin-ipc")]
     {
-        let ipc = video_delay_server::plugins::ipc_bridge::IpcBridgePlugin::new(cmd_tx);
+        let ipc = video_delay_server::plugins::ipc_bridge::IpcBridgePlugin::new(cmd_tx.clone());
         plugin_mgr.set_ipc_bridge(Arc::clone(&ipc));
         plugin_mgr.register(ipc);
     }
@@ -88,6 +88,24 @@ async fn main() {
     {
         plugin_mgr.register(Arc::new(video_delay_server::plugins::whip::WhipPlugin::new()));
     }
+    #[cfg(feature = "plugin-rtmp")]
+    {
+        plugin_mgr.register(Arc::new(video_delay_server::plugins::rtmp::RtmpPlugin::new()));
+    }
+    {
+        let vis = video_delay_server::plugins::vision_ane::VisionAnePlugin::new(
+            cfg.vision_ane.clone(),
+            stream.backend(),
+            cmd_tx,
+        );
+        plugin_mgr.set_vision_ane(Arc::clone(&vis));
+        plugin_mgr.register(vis);
+    }
+
+    let stream_hp = Arc::clone(&stream);
+    stream.backend().set_hotplug_callback(Box::new(move |connected| {
+        stream_hp.notify_hotplug(connected);
+    }));
 
     let rtc = WebRtcHub::new();
     let rtc_for_count = Arc::clone(&rtc);

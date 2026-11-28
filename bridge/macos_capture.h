@@ -30,6 +30,18 @@ typedef void (*VdsRawTapCallback)(
     float luma_mean
 );
 
+typedef void (*VdsVisionCallback)(
+    void* ctx,
+    uint64_t seq,
+    const uint8_t* json_ptr,
+    uint32_t json_len
+);
+
+typedef void (*VdsHotplugCallback)(
+    void* ctx,
+    bool connected
+);
+
 // Device enumeration: returns JSON string (caller must free via vds_free_string)
 char* vds_list_cameras_json(void);
 void  vds_free_string(char* ptr);
@@ -47,10 +59,13 @@ bool vds_capture_start(
     void* ctx,
     VdsEncodedCallback on_encoded,
     VdsRawTapCallback on_raw_tap,
+    VdsVisionCallback on_vision,
     char* out_name_buf,
     int32_t out_name_cap
 );
 void vds_capture_stop(void);
 void vds_capture_force_idr(void);
+void vds_set_vision_enabled(bool enabled);
+void vds_set_hotplug_callback(void* ctx, VdsHotplugCallback cb);
 
 #endif

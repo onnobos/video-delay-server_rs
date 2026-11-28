@@ -14,6 +14,7 @@ Captures camera input once via native `AVFoundation` + hardware `VideoToolbox` (
 - **Dual-Layer Plugin Bus**:
   - **External IPC Bridge**: Binary Unix socket (`~/Library/Caches/video-delay-server/plugin.sock`) and binary WebSocket (`/ws/plugin`) streaming `640×360 RGBA8` frames and accepting live overlay JSON or clip triggers (see [`plugins/examples/python_cv_overlay.py`](plugins/examples/python_cv_overlay.py)).
   - **WHIP Live Streaming**: Zero-re-encode WebRTC-HTTP Ingestion Protocol plugin (`POST /plugins/whip/config`).
+  - **YouTube / Twitch Live Streaming (RTMP / RTMPS)**: Zero-re-encode FLV AVC video + synchronized silent AAC-LC audio stream directly to YouTube Live (`rtmp://a.rtmp.youtube.com/live2` or `rtmps://a.rtmps.youtube.com/live2`), Twitch (`rtmp://live.twitch.tv/app`), or custom RTMP servers (`POST /plugins/rtmp/config` or the Web UI drawer).
 - **Headless Operations**: `./server.sh` manages persistent local code-signing (`setup-cert`), LaunchAgent auto-start (`autostart on|off`), 6-point diagnostics (`doctor`), and atomic updates with 10-second health-check auto-rollback (`update`).
 - **Idle-Until-Streamed Camera**: Server boots idle with the camera off and activates capture on **Start Streaming** (`POST /stream/start`).
 

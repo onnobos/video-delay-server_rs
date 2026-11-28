@@ -110,6 +110,7 @@ fn main() {
             "Foundation",
             "CoreGraphics",
             "CoreImage",
+            "Vision",
         ] {
             println!("cargo:rustc-link-lib=framework={fw}");
         }

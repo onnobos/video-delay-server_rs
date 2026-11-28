@@ -1,5 +1,8 @@
 #[cfg(feature = "plugin-ipc")]
 pub mod ipc_bridge;
+#[cfg(feature = "plugin-rtmp")]
+pub mod rtmp;
+pub mod vision_ane;
 #[cfg(feature = "plugin-whip")]
 pub mod whip;
 
@@ -76,6 +79,7 @@ pub struct PluginManager {
     cmd_tx: mpsc::Sender<PluginCommand>,
     #[cfg(feature = "plugin-ipc")]
     ipc_bridge: RwLock<Option<Arc<ipc_bridge::IpcBridgePlugin>>>,
+    vision_ane: RwLock<Option<Arc<vision_ane::VisionAnePlugin>>>,
 }
 
 impl PluginManager {
@@ -86,7 +90,16 @@ impl PluginManager {
             cmd_tx,
             #[cfg(feature = "plugin-ipc")]
             ipc_bridge: RwLock::new(None),
+            vision_ane: RwLock::new(None),
         })
+    }
+
+    pub fn set_vision_ane(&self, plugin: Arc<vision_ane::VisionAnePlugin>) {
+        *self.vision_ane.write() = Some(plugin);
+    }
+
+    pub fn vision_ane(&self) -> Option<Arc<vision_ane::VisionAnePlugin>> {
+        self.vision_ane.read().clone()
     }
 
     #[cfg(feature = "plugin-ipc")]

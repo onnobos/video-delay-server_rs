@@ -35,6 +35,15 @@ type VdsRawTapCallback = unsafe extern "C" fn(
     luma_mean: f32,
 );
 
+type VdsVisionCallback = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    seq: u64,
+    json_ptr: *const u8,
+    json_len: u32,
+);
+
+type VdsHotplugCallback = unsafe extern "C" fn(ctx: *mut c_void, connected: bool);
+
 extern "C" {
     fn vds_list_cameras_json() -> *mut c_char;
     fn vds_free_string(ptr: *mut c_char);
@@ -50,11 +59,14 @@ extern "C" {
         ctx: *mut c_void,
         on_encoded: Option<VdsEncodedCallback>,
         on_raw_tap: Option<VdsRawTapCallback>,
+        on_vision: Option<VdsVisionCallback>,
         out_name_buf: *mut c_char,
         out_name_cap: i32,
     ) -> bool;
     fn vds_capture_stop();
     fn vds_capture_force_idr();
+    fn vds_set_vision_enabled(enabled: bool);
+    fn vds_set_hotplug_callback(ctx: *mut c_void, cb: Option<VdsHotplugCallback>);
 }
 
 #[derive(Deserialize)]
@@ -71,7 +83,12 @@ struct RawSwiftDevice {
 struct CallbackState {
     on_encoded: Box<dyn Fn(EncodedPacket) + Send + Sync>,
     on_raw_tap: Box<dyn Fn(RawTapFrame) + Send + Sync>,
+    on_vision: Box<dyn Fn(u64, String) + Send + Sync>,
     logged_profile: AtomicBool,
+}
+
+struct HotplugState {
+    cb: Box<dyn Fn(bool) + Send + Sync>,
 }
 
 fn unix_ms_now() -> u64 {
@@ -171,8 +188,33 @@ unsafe extern "C" fn raw_tap_trampoline(
     });
 }
 
+unsafe extern "C" fn vision_trampoline(
+    ctx: *mut c_void,
+    seq: u64,
+    json_ptr: *const u8,
+    json_len: u32,
+) {
+    if ctx.is_null() || json_ptr.is_null() || json_len == 0 {
+        return;
+    }
+    let state = &*(ctx as *const CallbackState);
+    let slice = std::slice::from_raw_parts(json_ptr, json_len as usize);
+    if let Ok(s) = std::str::from_utf8(slice) {
+        (state.on_vision)(seq, s.to_owned());
+    }
+}
+
+unsafe extern "C" fn hotplug_trampoline(ctx: *mut c_void, connected: bool) {
+    if ctx.is_null() {
+        return;
+    }
+    let state = &*(ctx as *const HotplugState);
+    (state.cb)(connected);
+}
+
 pub struct MacOsCaptureBackend {
     active_state: Mutex<Option<*mut CallbackState>>,
+    hotplug_state: Mutex<Option<*mut HotplugState>>,
 }
 
 unsafe impl Send for MacOsCaptureBackend {}
@@ -188,6 +230,7 @@ impl MacOsCaptureBackend {
     pub fn new() -> Self {
         Self {
             active_state: Mutex::new(None),
+            hotplug_state: Mutex::new(None),
         }
     }
 }
@@ -195,6 +238,15 @@ impl MacOsCaptureBackend {
 impl Drop for MacOsCaptureBackend {
     fn drop(&mut self) {
         self.stop();
+        let prev_hp = self.hotplug_state.lock().take();
+        unsafe {
+            vds_set_hotplug_callback(std::ptr::null_mut(), None);
+        }
+        if let Some(ptr) = prev_hp {
+            unsafe {
+                drop(Box::from_raw(ptr));
+            }
+        }
     }
 }
 
@@ -255,6 +307,7 @@ impl CaptureBackend for MacOsCaptureBackend {
         raw_tap_stride: u32,
         on_encoded: Box<dyn Fn(EncodedPacket) + Send + Sync>,
         on_raw_tap: Box<dyn Fn(RawTapFrame) + Send + Sync>,
+        on_vision: Box<dyn Fn(u64, String) + Send + Sync>,
     ) -> Result<String, String> {
         self.stop();
 
@@ -264,6 +317,7 @@ impl CaptureBackend for MacOsCaptureBackend {
         let state_ptr = Box::into_raw(Box::new(CallbackState {
             on_encoded,
             on_raw_tap,
+            on_vision,
             logged_profile: AtomicBool::new(false),
         }));
 
@@ -280,6 +334,7 @@ impl CaptureBackend for MacOsCaptureBackend {
                 state_ptr as *mut c_void,
                 Some(encoded_trampoline),
                 Some(raw_tap_trampoline),
+                Some(vision_trampoline),
                 name_buf.as_mut_ptr() as *mut c_char,
                 name_buf.len() as i32,
             )
@@ -304,7 +359,6 @@ impl CaptureBackend for MacOsCaptureBackend {
 
     fn stop(&self) {
         let prev = self.active_state.lock().take();
-        // Swift vds_capture_stop() drains both capture & raw-tap queues before returning
         unsafe {
             vds_capture_stop();
         }
@@ -318,6 +372,25 @@ impl CaptureBackend for MacOsCaptureBackend {
     fn force_idr(&self) {
         unsafe {
             vds_capture_force_idr();
+        }
+    }
+
+    fn set_vision_enabled(&self, enabled: bool) {
+        unsafe {
+            vds_set_vision_enabled(enabled);
+        }
+    }
+
+    fn set_hotplug_callback(&self, cb: Box<dyn Fn(bool) + Send + Sync>) {
+        let new_ptr = Box::into_raw(Box::new(HotplugState { cb }));
+        let old = self.hotplug_state.lock().replace(new_ptr);
+        unsafe {
+            vds_set_hotplug_callback(new_ptr as *mut c_void, Some(hotplug_trampoline));
+        }
+        if let Some(old_ptr) = old {
+            unsafe {
+                drop(Box::from_raw(old_ptr));
+            }
         }
     }
 }

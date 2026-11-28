@@ -45,6 +45,7 @@ pub struct ClipQuery {
 #[derive(Deserialize)]
 pub struct ClipBody {
     pub seconds: Option<u32>,
+    pub end_seq: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +115,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/system/version", get(system_version))
         .route("/system/update", post(system_update))
         .route("/system/autostart", get(get_autostart).post(set_autostart))
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(prometheus_metrics))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -175,11 +178,9 @@ async fn handle_offer(
     State(state): State<AppState>,
     Json(req): Json<SdpOfferRequest>,
 ) -> Response {
-    let rx = state.stream.subscribe_playhead();
-    let telemetry_tx = state.stream.telemetry_sender();
     match state
         .rtc
-        .handle_offer(req, rx, telemetry_tx, state.stream.metrics())
+        .handle_offer(req, Arc::clone(&state.stream))
         .await
     {
         Ok(ans) => Json(ans).into_response(),
@@ -308,13 +309,14 @@ async fn record_clip(
     Query(q): Query<ClipQuery>,
     body: Option<Json<ClipBody>>,
 ) -> Response {
+    let end_seq = body.as_ref().and_then(|b| b.end_seq);
     let seconds = body
         .and_then(|b| b.seconds)
         .or(q.seconds)
         .unwrap_or(30)
         .clamp(5, 120);
 
-    match state.stream.export_clip(seconds).await {
+    match state.stream.export_clip_at(end_seq, seconds).await {
         Ok(info) => Json(info).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response(),
     }
@@ -493,4 +495,42 @@ async fn set_autostart(
         Ok(st) => Json(st).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response(),
     }
+}
+
+async fn healthz() -> impl IntoResponse {
+    Json(json!({ "ok": true }))
+}
+
+async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+    let st = state.stream.status().await;
+    let peers = state.rtc.peer_count();
+    let ram_bytes = (st.health.ram_mb as f64) * 1024.0 * 1024.0;
+    let body = format!(
+        "# TYPE vds_cap_fps gauge\nvds_cap_fps {:.2}\n\
+         # TYPE vds_tx_fps gauge\nvds_tx_fps {:.2}\n\
+         # TYPE vds_rtc_fps gauge\nvds_rtc_fps {:.2}\n\
+         # TYPE vds_ram_bytes gauge\nvds_ram_bytes {:.0}\n\
+         # TYPE vds_ring_frames gauge\nvds_ring_frames {}\n\
+         # TYPE vds_ring_bytes gauge\nvds_ring_bytes {}\n\
+         # TYPE vds_active_peers gauge\nvds_active_peers {}\n\
+         # TYPE vds_dropped_frames counter\nvds_dropped_frames {}\n\
+         # TYPE vds_total_captured counter\nvds_total_captured {}\n",
+        st.health.cap_fps,
+        st.health.tx_fps,
+        st.health.rtc_fps,
+        ram_bytes,
+        st.ring_frames,
+        st.ring_bytes,
+        peers,
+        st.health.dropped_frames,
+        st.health.total_captured
+    );
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
 }

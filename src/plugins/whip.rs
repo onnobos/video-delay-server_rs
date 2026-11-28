@@ -269,8 +269,7 @@ impl MediaPlugin for WhipPlugin {
             }
             sess.awaiting_keyframe.store(false, Ordering::Relaxed);
         }
-        let fps = playhead.frame.measured_fps.max(5.0);
-        let dur = Duration::from_secs_f32(1.0 / fps);
+        let dur = Duration::from_micros(playhead.duration_us.max(5_000));
         let sample = Sample {
             data: playhead.annexb_data.clone(),
             duration: dur,

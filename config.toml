@@ -1,6 +1,7 @@
 host = "0.0.0.0"
 port = 8001
 api_token = ""
+ice_servers = []
 
 [capture]
 cam_unique_id = "0x22000000c45636b"
@@ -19,8 +20,8 @@ max_delay_seconds = 120
 max_ring_bytes = 134217728
 
 [overlays]
-show_timestamp = true
-show_fps = true
+show_timestamp = false
+show_fps = false
 show_camera_name = false
 show_cv_overlays = true
 
@@ -29,3 +30,10 @@ record_on_stream = false
 recordings_dir = "recordings"
 thumbnails_dir = "thumbnails"
 logs_dir = "logs"
+
+[vision_ane]
+enabled = false
+auto_clip_enabled = false
+motion_threshold = 0.07999999821186066
+cooldown_seconds = 15
+clip_seconds = 15

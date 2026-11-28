@@ -2,6 +2,7 @@ use crate::capture::avcc_to_annexb;
 use bytes::Bytes;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::Instant;
 
 const CV_CARRY_TTL_MS: u64 = 250;
 
@@ -49,9 +50,42 @@ pub struct EncodedFrame {
 pub struct PlayheadFrame {
     pub frame: Arc<EncodedFrame>,
     pub annexb_data: Bytes,
+    pub duration_us: u64,
     pub cv_overlay: Option<Arc<CvOverlayPayload>>,
     pub buffering: bool,
     pub buffered_seconds: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ViewerMode {
+    FollowShared,
+    Paused,
+    Playback { speed: f32 },
+}
+
+#[derive(Debug, Clone)]
+pub struct ViewerCursor {
+    pub mode: ViewerMode,
+    pub current_seq: u64,
+    pub awaiting_keyframe: bool,
+    pub last_step_instant: Instant,
+}
+
+impl Default for ViewerCursor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewerCursor {
+    pub fn new() -> Self {
+        Self {
+            mode: ViewerMode::FollowShared,
+            current_seq: 0,
+            awaiting_keyframe: true,
+            last_step_instant: Instant::now(),
+        }
+    }
 }
 
 struct StoredCvOverlay {
@@ -252,7 +286,13 @@ impl GopRingBuffer {
         }
     }
 
-    fn build_playhead_frame(&self, frame: Arc<EncodedFrame>, buffering: bool, buffered_seconds: f32) -> PlayheadFrame {
+    fn build_playhead_frame(
+        &self,
+        frame: Arc<EncodedFrame>,
+        duration_us: u64,
+        buffering: bool,
+        buffered_seconds: f32,
+    ) -> PlayheadFrame {
         let annexb_data = avcc_to_annexb(
             &frame.avcc_data,
             frame.nalu_len_size,
@@ -264,10 +304,28 @@ impl GopRingBuffer {
         PlayheadFrame {
             frame,
             annexb_data,
+            duration_us,
             cv_overlay,
             buffering,
             buffered_seconds,
         }
+    }
+
+    fn frame_duration_us(&self, idx: usize) -> u64 {
+        let cur = &self.frames[idx];
+        if idx > 0 {
+            let delta = cur.pts_us.saturating_sub(self.frames[idx - 1].pts_us);
+            if delta > 0 {
+                return (delta as u64).clamp(5_000, 200_000);
+            }
+        } else if idx + 1 < self.frames.len() {
+            let delta = self.frames[idx + 1].pts_us.saturating_sub(cur.pts_us);
+            if delta > 0 {
+                return (delta as u64).clamp(5_000, 200_000);
+            }
+        }
+        let fps = cur.measured_fps.clamp(5.0, 120.0);
+        (1_000_000.0 / fps as f64).round() as u64
     }
 
     /// Advances or holds the delayed playhead and returns the `PlayheadFrame` to fan out.
@@ -298,15 +356,17 @@ impl GopRingBuffer {
                 idr
             };
             let frame = Arc::clone(&self.frames[idx]);
-            return Some(self.build_playhead_frame(frame, false, buffered_sec));
+            let dur = self.frame_duration_us(idx);
+            return Some(self.build_playhead_frame(frame, dur, false, buffered_sec));
         }
 
         // Warm-up phase while buffered duration < delay_seconds: hold on oldest IDR
         if span_us < target_delay_us {
             let idr_idx = self.frames.iter().position(|f| f.is_keyframe).unwrap_or(0);
             let frame = Arc::clone(&self.frames[idr_idx]);
+            let dur = self.frame_duration_us(idr_idx);
             self.last_emitted_seq = frame.seq;
-            return Some(self.build_playhead_frame(frame, true, buffered_sec));
+            return Some(self.build_playhead_frame(frame, dur, true, buffered_sec));
         }
 
         // If a delay slider jump or resume requested snapping, jump straight to nearest IDR
@@ -314,8 +374,9 @@ impl GopRingBuffer {
             let pos = self.frames.partition_point(|f| f.pts_us <= snap_pts);
             let idr_idx = self.nearest_idr_idx(pos.saturating_sub(1));
             let frame = Arc::clone(&self.frames[idr_idx]);
+            let dur = self.frame_duration_us(idr_idx);
             self.last_emitted_seq = frame.seq;
-            return Some(self.build_playhead_frame(frame, false, buffered_sec));
+            return Some(self.build_playhead_frame(frame, dur, false, buffered_sec));
         }
 
         // Normal sequential advance toward `newest_pts - target_delay_us`
@@ -347,30 +408,207 @@ impl GopRingBuffer {
         };
 
         let frame = Arc::clone(&self.frames[next_idx]);
+        let dur = self.frame_duration_us(next_idx);
         self.last_emitted_seq = frame.seq;
-        Some(self.build_playhead_frame(frame, false, buffered_sec))
+        Some(self.build_playhead_frame(frame, dur, false, buffered_sec))
     }
 
-    /// Slices the last `n_sec` of frames from the ring buffer, always starting on an IDR keyframe.
-    pub fn export_last_seconds(&self, n_sec: u32) -> Vec<Arc<EncodedFrame>> {
+    pub fn last_emitted_seq(&self) -> u64 {
+        self.last_emitted_seq
+    }
+
+    pub fn offset_seconds_for_seq(&self, seq: u64) -> f32 {
+        let Some(newest) = self.frames.back() else {
+            return 0.0;
+        };
+        let idx = self
+            .frames
+            .partition_point(|f| f.seq < seq)
+            .min(self.frames.len().saturating_sub(1));
+        ((newest.pts_us - self.frames[idx].pts_us).max(0) as f32) / 1_000_000.0
+    }
+
+    /// Advances an independent per-viewer DVR cursor (`Playback { speed }`), supporting slow-motion
+    /// (`0.25x`, `0.5x`) and fast-forward (`2.0x`) without affecting other connected viewers.
+    pub fn step_viewer(&self, cursor: &mut ViewerCursor) -> Option<PlayheadFrame> {
+        let speed = match cursor.mode {
+            ViewerMode::Playback { speed } => speed.clamp(0.1, 4.0),
+            ViewerMode::FollowShared | ViewerMode::Paused => return None,
+        };
+        if self.frames.is_empty() {
+            return None;
+        }
+        let mut next_idx = if cursor.current_seq == 0 {
+            self.nearest_idr_idx(0)
+        } else {
+            self.frames.partition_point(|f| f.seq <= cursor.current_seq)
+        };
+        if next_idx >= self.frames.len() {
+            return None;
+        }
+        if cursor.awaiting_keyframe && !self.frames[next_idx].is_keyframe {
+            next_idx = self.nearest_idr_idx(next_idx);
+        }
+
+        let base_dur_us = self.frame_duration_us(next_idx);
+        let scaled_dur_us = ((base_dur_us as f64) / (speed as f64)).round() as u64;
+        let scaled_clamped = scaled_dur_us.clamp(5_000, 800_000);
+        if (cursor.last_step_instant.elapsed().as_micros() as u64) < scaled_clamped {
+            return None;
+        }
+
+        let frame = Arc::clone(&self.frames[next_idx]);
+        cursor.current_seq = frame.seq;
+        cursor.awaiting_keyframe = false;
+        cursor.last_step_instant = Instant::now();
+        Some(self.build_playhead_frame(frame, scaled_clamped, false, self.buffered_seconds()))
+    }
+
+    /// Seeks a viewer cursor backward/forward by `delta_seconds` and snaps to nearest IDR.
+    pub fn seek_viewer_relative(
+        &self,
+        cursor: &mut ViewerCursor,
+        delta_seconds: i32,
+        fallback_seq: u64,
+    ) -> Option<PlayheadFrame> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let anchor_seq = if cursor.current_seq > 0 {
+            cursor.current_seq
+        } else if fallback_seq > 0 {
+            fallback_seq
+        } else {
+            self.frames.back()?.seq
+        };
+        let anchor_idx = self
+            .frames
+            .partition_point(|f| f.seq < anchor_seq)
+            .min(self.frames.len() - 1);
+        let target_pts = self.frames[anchor_idx].pts_us + (delta_seconds as i64 * 1_000_000);
+        let pos = self.frames.partition_point(|f| f.pts_us <= target_pts);
+        let idr_idx = self.nearest_idr_idx(pos.saturating_sub(1));
+
+        let frame = Arc::clone(&self.frames[idr_idx]);
+        let dur = self.frame_duration_us(idr_idx);
+        cursor.current_seq = frame.seq;
+        cursor.awaiting_keyframe = false;
+        cursor.last_step_instant = Instant::now();
+        if cursor.mode == ViewerMode::FollowShared {
+            cursor.mode = ViewerMode::Playback { speed: 1.0 };
+        }
+        Some(self.build_playhead_frame(frame, dur, false, self.buffered_seconds()))
+    }
+
+    /// Steps a viewer cursor by `delta_frames` (positive or negative) and pauses on the target frame.
+    /// Negative steps return the enclosing GOP slice `[idr..=target]` so the decoder renders cleanly.
+    pub fn step_viewer_frames(
+        &self,
+        cursor: &mut ViewerCursor,
+        delta_frames: i32,
+        fallback_seq: u64,
+    ) -> Vec<PlayheadFrame> {
         if self.frames.is_empty() {
             return Vec::new();
         }
-        let newest_pts = self.frames.back().unwrap().pts_us;
-        let cutoff = newest_pts - (n_sec.clamp(1, 120) as i64 * 1_000_000);
+        let anchor_seq = if cursor.current_seq > 0 {
+            cursor.current_seq
+        } else if fallback_seq > 0 {
+            fallback_seq
+        } else {
+            self.frames.back().unwrap().seq
+        };
+        let anchor_idx = self
+            .frames
+            .partition_point(|f| f.seq < anchor_seq)
+            .min(self.frames.len() - 1);
+
+        let target_idx = if delta_frames >= 0 {
+            (anchor_idx + delta_frames as usize).min(self.frames.len() - 1)
+        } else {
+            anchor_idx.saturating_sub(delta_frames.unsigned_abs() as usize)
+        };
+
+        let buffered = self.buffered_seconds();
+        cursor.mode = ViewerMode::Paused;
+        cursor.current_seq = self.frames[target_idx].seq;
+        cursor.awaiting_keyframe = false;
+        cursor.last_step_instant = Instant::now();
+
+        if delta_frames > 0 && target_idx > anchor_idx {
+            return ((anchor_idx + 1)..=target_idx)
+                .map(|i| {
+                    self.build_playhead_frame(
+                        Arc::clone(&self.frames[i]),
+                        self.frame_duration_us(i),
+                        false,
+                        buffered,
+                    )
+                })
+                .collect();
+        }
+
+        // Backward or zero step: emit from enclosing IDR up to target_idx for clean decode
+        let mut start_idx = target_idx;
+        while start_idx > 0 && !self.frames[start_idx].is_keyframe {
+            start_idx -= 1;
+        }
+        (start_idx..=target_idx)
+            .map(|i| {
+                self.build_playhead_frame(
+                    Arc::clone(&self.frames[i]),
+                    self.frame_duration_us(i),
+                    false,
+                    buffered,
+                )
+            })
+            .collect()
+    }
+
+    /// Slices `[end - n_sec .. end]` starting cleanly on an IDR keyframe.
+    pub fn export_window(&self, end_seq: Option<u64>, n_sec: u32) -> Vec<Arc<EncodedFrame>> {
+        if self.frames.is_empty() {
+            return Vec::new();
+        }
+        let end_idx = match end_seq {
+            Some(seq) if seq > 0 => self
+                .frames
+                .partition_point(|f| f.seq <= seq)
+                .saturating_sub(1)
+                .min(self.frames.len() - 1),
+            _ => self.frames.len() - 1,
+        };
+        let end_pts = self.frames[end_idx].pts_us;
+        let cutoff = end_pts - (n_sec.clamp(1, 120) as i64 * 1_000_000);
         let pos = self.frames.partition_point(|f| f.pts_us < cutoff);
-        let mut start_idx = pos.min(self.frames.len() - 1);
+        let mut start_idx = pos.min(end_idx);
         while start_idx > 0 && !self.frames[start_idx].is_keyframe {
             start_idx -= 1;
         }
         if !self.frames[start_idx].is_keyframe {
-            if let Some(idr) = self.frames.iter().skip(start_idx).position(|f| f.is_keyframe) {
+            if let Some(idr) = self
+                .frames
+                .iter()
+                .take(end_idx + 1)
+                .skip(start_idx)
+                .position(|f| f.is_keyframe)
+            {
                 start_idx += idr;
             } else {
                 return Vec::new();
             }
         }
-        self.frames.iter().skip(start_idx).cloned().collect()
+        self.frames
+            .iter()
+            .take(end_idx + 1)
+            .skip(start_idx)
+            .cloned()
+            .collect()
+    }
+
+    /// Slices the last `n_sec` of frames from the ring buffer, always starting on an IDR keyframe.
+    pub fn export_last_seconds(&self, n_sec: u32) -> Vec<Arc<EncodedFrame>> {
+        self.export_window(None, n_sec)
     }
 
     /// Returns the GOP slice leading up to and including the target playhead (or live edge) frame,

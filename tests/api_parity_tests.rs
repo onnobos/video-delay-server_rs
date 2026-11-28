@@ -80,7 +80,15 @@ async fn core_endpoints_and_settings_parity() {
     assert_eq!(patched["delay_seconds"], 15);
     assert_eq!(patched["show_camera_name"], true);
 
-    for uri in ["/cameras", "/videos", "/plugins", "/system/version", "/diagnostics"] {
+    for uri in [
+        "/cameras",
+        "/videos",
+        "/plugins",
+        "/system/version",
+        "/diagnostics",
+        "/healthz",
+        "/metrics",
+    ] {
         let r = app
             .clone()
             .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -88,6 +96,18 @@ async fn core_endpoints_and_settings_parity() {
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK, "GET {uri} failed");
     }
+
+    let metrics_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let metrics_text = String::from_utf8(
+        metrics_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+    .unwrap();
+    assert!(metrics_text.contains("vds_cap_fps"));
+    assert!(metrics_text.contains("vds_active_peers"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
