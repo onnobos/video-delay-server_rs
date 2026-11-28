@@ -36,9 +36,11 @@ pub struct SnapshotOverlayInfo {
     pub cv: Option<Arc<CvOverlayPayload>>,
 }
 
+type StopReplyTx = oneshot::Sender<Result<Option<ClipExportInfo>, String>>;
+
 pub struct Mp4RecorderHandle {
     tx: mpsc::Sender<Arc<EncodedFrame>>,
-    stop_tx: Option<oneshot::Sender<oneshot::Sender<Result<Option<ClipExportInfo>, String>>>>,
+    stop_tx: Option<oneshot::Sender<StopReplyTx>>,
     pub filename: String,
     pub path: PathBuf,
 }
@@ -118,7 +120,7 @@ impl Mp4RecorderHandle {
                     if !frame.is_keyframe {
                         return Ok(());
                     }
-                    let (Some(ref sps), Some(ref pps)) = (frame.sps.as_ref(), frame.pps.as_ref()) else {
+                    let (Some(sps), Some(pps)) = (frame.sps.as_ref(), frame.pps.as_ref()) else {
                         return Ok(());
                     };
                     let w = create_mp4_writer(&out_path, frame.width, frame.height, sps, pps)?;
@@ -513,7 +515,7 @@ fn draw_text(img: &mut RgbImage, x: i32, y: i32, text: &str, scale: i32, col: Rg
                 if (bits >> (4 - col_idx)) & 1 == 1 {
                     for sy in 0..scale {
                         for sx in 0..scale {
-                            let px = cx + (col_idx as i32 * scale) + sx;
+                            let px = cx + (col_idx * scale) + sx;
                             let py = y + (row_idx as i32 * scale) + sy;
                             if px >= 0 && py >= 0 && (px as u32) < iw && (py as u32) < ih {
                                 img.put_pixel(px as u32, py as u32, col);

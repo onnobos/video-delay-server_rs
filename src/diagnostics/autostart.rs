@@ -10,7 +10,7 @@ pub struct AutostartStatus {
 }
 
 pub fn default_label() -> String {
-    let user = std::env::var("USER").unwrap_or_else(|_| "admin".to_string());
+    let user = std::env::var("USER").unwrap_or_else(|_| "user".to_string());
     format!("com.{user}.video_delay_server_rs")
 }
 
@@ -51,6 +51,12 @@ fn plist_has_run_at_load_true(xml: &str) -> bool {
         }
     }
     false
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 pub fn set_enabled_at(
@@ -108,11 +114,12 @@ pub fn set_enabled_at(
 </dict>
 </plist>
 "#,
-        bin = bin_path.display(),
-        cfg = config_path.display(),
-        wd = work_dir.display(),
-        stdout_log = logs_dir.join("launchd_stdout.log").display(),
-        stderr_log = logs_dir.join("launchd_stderr.log").display(),
+        label = xml_escape(label),
+        bin = xml_escape(&bin_path.display().to_string()),
+        cfg = xml_escape(&config_path.display().to_string()),
+        wd = xml_escape(&work_dir.display().to_string()),
+        stdout_log = xml_escape(&logs_dir.join("launchd_stdout.log").display().to_string()),
+        stderr_log = xml_escape(&logs_dir.join("launchd_stderr.log").display().to_string()),
     );
 
     fs::write(plist_path, plist_xml)

@@ -38,19 +38,39 @@
         const card = document.createElement('div');
         card.className = 'video-card';
         const mb = (v.size / (1024 * 1024)).toFixed(2);
-        const poster = v.thumbnail_url ? `poster="${v.thumbnail_url}"` : '';
-        card.innerHTML = `
-          <video controls preload="none" ${poster} src="${v.url}"></video>
-          <div class="video-meta">
-            <div style="font-weight:600;word-break:break-all;">${v.filename}</div>
-            <div style="color:#8ea0b8;margin:4px 0 8px;">${mb} MB</div>
-            <div class="row">
-              <a href="${v.url}" download="${v.filename}" style="flex:1;text-align:center;color:#38bdf8;padding:7px;border:1px solid #243044;border-radius:7px;text-decoration:none;">Download</a>
-              <button class="danger" data-del="${v.filename}">Delete</button>
-            </div>
-          </div>
-        `;
-        card.querySelector('[data-del]').onclick = async () => {
+
+        const videoEl = document.createElement('video');
+        videoEl.controls = true;
+        videoEl.preload = 'none';
+        videoEl.src = v.url;
+        if (v.thumbnail_url) videoEl.poster = v.thumbnail_url;
+
+        const meta = document.createElement('div');
+        meta.className = 'video-meta';
+
+        const title = document.createElement('div');
+        title.style.fontWeight = '600';
+        title.style.wordBreak = 'break-all';
+        title.textContent = v.filename;
+
+        const sizeEl = document.createElement('div');
+        sizeEl.style.color = '#8ea0b8';
+        sizeEl.style.margin = '4px 0 8px';
+        sizeEl.textContent = `${mb} MB`;
+
+        const row = document.createElement('div');
+        row.className = 'row';
+
+        const dl = document.createElement('a');
+        dl.href = v.url;
+        dl.download = v.filename;
+        dl.textContent = 'Download';
+        dl.style.cssText = 'flex:1;text-align:center;color:#38bdf8;padding:7px;border:1px solid #243044;border-radius:7px;text-decoration:none;';
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'danger';
+        delBtn.textContent = 'Delete';
+        delBtn.onclick = async () => {
           if (!confirm(`Delete ${v.filename}?`)) return;
           const delRes = await fetch(`/videos/${encodeURIComponent(v.filename)}`, {
             method: 'DELETE',
@@ -59,6 +79,14 @@
           if (delRes.ok) loadGallery();
           else alert('Delete failed (check api_token if configured)');
         };
+
+        row.appendChild(dl);
+        row.appendChild(delBtn);
+        meta.appendChild(title);
+        meta.appendChild(sizeEl);
+        meta.appendChild(row);
+        card.appendChild(videoEl);
+        card.appendChild(meta);
         root.appendChild(card);
       }
     }

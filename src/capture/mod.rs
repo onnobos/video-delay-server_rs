@@ -45,6 +45,7 @@ pub struct EncodedPacket {
 pub trait CaptureBackend: Send + Sync {
     fn list_devices(&self) -> Vec<CameraDeviceInfo>;
     fn check_tcc_permission(&self) -> i32; // 0=not_determined, 1=restricted, 2=denied, 3=authorized
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &self,
         device_unique_id: &str,

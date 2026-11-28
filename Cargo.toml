@@ -3,6 +3,11 @@ name = "video-delay-server"
 version = "3.0.0"
 edition = "2021"
 build = "build.rs"
+license = "MIT"
+repository = "https://github.com/onnobos/video-delay-server_rs"
+readme = "README.md"
+keywords = ["webrtc", "video", "videotoolbox", "h264", "macos"]
+categories = ["multimedia::video", "network-programming"]
 description = "Ultra-low-CPU Rust + VideoToolbox live video delay server with highlight clipping and plugin bus"
 
 [features]

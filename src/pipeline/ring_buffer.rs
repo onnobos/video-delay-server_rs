@@ -207,6 +207,10 @@ impl GopRingBuffer {
         self.frames.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
     }
@@ -230,8 +234,8 @@ impl GopRingBuffer {
             }
             back -= 1;
         }
-        for fwd in clamped..self.frames.len() {
-            if self.frames[fwd].is_keyframe {
+        for (fwd, frame) in self.frames.iter().enumerate().skip(clamped) {
+            if frame.is_keyframe {
                 return fwd;
             }
         }

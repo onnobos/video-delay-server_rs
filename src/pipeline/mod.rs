@@ -240,7 +240,7 @@ impl StreamManager {
                 hold_tick_counter = hold_tick_counter.wrapping_add(1);
                 let should_emit_video = if paused {
                     // When paused, emit frame-hold telemetry at ~2 Hz without advancing timeline
-                    hold_tick_counter % (fps / 2).max(1) == 0
+                    hold_tick_counter.is_multiple_of((fps / 2).max(1))
                 } else {
                     true
                 };
@@ -627,7 +627,7 @@ impl StreamManager {
                 })
             })
             .collect();
-        videos.sort_by(|a, b| b.modified_unix.cmp(&a.modified_unix));
+        videos.sort_by_key(|a| std::cmp::Reverse(a.modified_unix));
         videos
     }
 

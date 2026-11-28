@@ -118,10 +118,10 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-fn check_privileged_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+fn check_privileged_auth(state: &AppState, headers: &HeaderMap) -> Option<Response> {
     let expected = state.stream.config_snapshot().api_token;
     if expected.trim().is_empty() {
-        return Ok(());
+        return None;
     }
     let auth = headers
         .get(header::AUTHORIZATION)
@@ -129,13 +129,15 @@ fn check_privileged_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Re
         .unwrap_or("");
     let provided = auth.strip_prefix("Bearer ").unwrap_or("").trim();
     if provided == expected.trim() {
-        Ok(())
+        None
     } else {
-        Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "Unauthorized: invalid or missing Bearer api_token" })),
+        Some(
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "Unauthorized: invalid or missing Bearer api_token" })),
+            )
+                .into_response(),
         )
-            .into_response())
     }
 }
 
@@ -327,7 +329,7 @@ async fn delete_video(
     headers: HeaderMap,
     AxumPath(filename): AxumPath<String>,
 ) -> Response {
-    if let Err(resp) = check_privileged_auth(&state, &headers) {
+    if let Some(resp) = check_privileged_auth(&state, &headers) {
         return resp;
     }
     match state.stream.delete_video(&filename) {
@@ -405,7 +407,7 @@ async fn diagnostics_test_pattern(State(state): State<AppState>) -> Response {
 }
 
 async fn system_restart_mac(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_privileged_auth(&state, &headers) {
+    if let Some(resp) = check_privileged_auth(&state, &headers) {
         return resp;
     }
     match power::perform_power_action(&state.stream, &state.rtc, PowerAction::Restart).await {
@@ -415,7 +417,7 @@ async fn system_restart_mac(State(state): State<AppState>, headers: HeaderMap) -
 }
 
 async fn system_shutdown_mac(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_privileged_auth(&state, &headers) {
+    if let Some(resp) = check_privileged_auth(&state, &headers) {
         return resp;
     }
     match power::perform_power_action(&state.stream, &state.rtc, PowerAction::Shutdown).await {
@@ -434,7 +436,7 @@ async fn configure_plugin(
     AxumPath(id): AxumPath<String>,
     Json(req): Json<PluginConfigRequest>,
 ) -> Response {
-    if let Err(resp) = check_privileged_auth(&state, &headers) {
+    if let Some(resp) = check_privileged_auth(&state, &headers) {
         return resp;
     }
     match state
@@ -466,7 +468,7 @@ async fn system_version() -> impl IntoResponse {
 }
 
 async fn system_update(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_privileged_auth(&state, &headers) {
+    if let Some(resp) = check_privileged_auth(&state, &headers) {
         return resp;
     }
     match updater::spawn_detached_update() {
@@ -484,7 +486,7 @@ async fn set_autostart(
     headers: HeaderMap,
     Json(req): Json<AutostartRequest>,
 ) -> Response {
-    if let Err(resp) = check_privileged_auth(&state, &headers) {
+    if let Some(resp) = check_privileged_auth(&state, &headers) {
         return resp;
     }
     match autostart::set_enabled(req.enabled, state.stream.config_path()) {

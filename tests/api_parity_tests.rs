@@ -21,11 +21,16 @@ fn build_test_app(api_token: &str) -> (axum::Router, PathBuf) {
     std::fs::create_dir_all(tmp.join("thumbnails")).unwrap();
     std::fs::create_dir_all(tmp.join("logs")).unwrap();
 
-    let mut cfg = AppConfig::default();
-    cfg.api_token = api_token.to_string();
-    cfg.recording.recordings_dir = tmp.join("recordings");
-    cfg.recording.thumbnails_dir = tmp.join("thumbnails");
-    cfg.recording.logs_dir = tmp.join("logs");
+    let cfg = AppConfig {
+        api_token: api_token.to_string(),
+        recording: video_delay_server::config::RecordingConfig {
+            recordings_dir: tmp.join("recordings"),
+            thumbnails_dir: tmp.join("thumbnails"),
+            logs_dir: tmp.join("logs"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
 
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
     let pm = PluginManager::new(cmd_tx);

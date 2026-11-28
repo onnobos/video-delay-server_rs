@@ -308,12 +308,11 @@ impl WebRtcHub {
             })
         }));
 
-        let offer = if offer_req.sdp_type.eq_ignore_ascii_case("offer") {
-            RTCSessionDescription::offer(offer_req.sdp)
-        } else {
-            RTCSessionDescription::offer(offer_req.sdp)
+        if !offer_req.sdp_type.eq_ignore_ascii_case("offer") {
+            return Err(format!("Expected SDP type 'offer', got '{}'", offer_req.sdp_type));
         }
-        .map_err(|e| format!("Invalid SDP offer: {e}"))?;
+        let offer = RTCSessionDescription::offer(offer_req.sdp)
+            .map_err(|e| format!("Invalid SDP offer: {e}"))?;
 
         pc.set_remote_description(offer)
             .await

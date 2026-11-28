@@ -14,6 +14,7 @@ pub struct TestPatternRunner {
 }
 
 impl TestPatternRunner {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         width: u32,
         height: u32,
@@ -98,7 +99,7 @@ impl TestPatternRunner {
                                 });
                             }
 
-                            if raw_tap_stride > 0 && seq % raw_tap_stride as u64 == 0 {
+                            if raw_tap_stride > 0 && seq.is_multiple_of(raw_tap_stride as u64) {
                                 let rgba = render_downscaled_smpte_rgba(640, 360, seq);
                                 on_raw_tap(RawTapFrame {
                                     seq,
