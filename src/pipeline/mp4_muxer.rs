@@ -329,9 +329,10 @@ fn decode_gop_to_rgb(gop_frames: &[Arc<EncodedFrame>]) -> Result<RgbImage, Strin
         return Err("Empty GOP slice".into());
     }
     let mut decoder = Decoder::new().map_err(|e| format!("OpenH264 decoder init failed: {e:?}"))?;
+    let last_idx = gop_frames.len() - 1;
     let mut last_rgb: Option<RgbImage> = None;
 
-    for frame in gop_frames {
+    for (idx, frame) in gop_frames.iter().enumerate() {
         let annexb = avcc_to_annexb(
             &frame.avcc_data,
             frame.nalu_len_size,
@@ -340,16 +341,24 @@ fn decode_gop_to_rgb(gop_frames: &[Arc<EncodedFrame>]) -> Result<RgbImage, Strin
             frame.pps.as_deref(),
         );
         if let Ok(Some(yuv)) = decoder.decode(&annexb) {
-            let (w, h) = yuv.dimensions();
-            let mut rgb = vec![0u8; w * h * 3];
-            yuv.write_rgb8(&mut rgb);
-            if let Some(img) = ImageBuffer::<Rgb<u8>, _>::from_raw(w as u32, h as u32, rgb) {
-                last_rgb = Some(img);
+            if idx == last_idx {
+                let (w, h) = yuv.dimensions();
+                let mut rgb = vec![0u8; w * h * 3];
+                yuv.write_rgb8(&mut rgb);
+                if let Some(img) = ImageBuffer::<Rgb<u8>, _>::from_raw(w as u32, h as u32, rgb) {
+                    last_rgb = Some(img);
+                }
             }
         }
     }
 
-    last_rgb.ok_or_else(|| "OpenH264 produced no decoded picture for GOP".into())
+    if let Some(img) = last_rgb {
+        return Ok(img);
+    }
+    if gop_frames.len() > 1 {
+        return decode_gop_to_rgb(&gop_frames[..last_idx]);
+    }
+    Err("OpenH264 produced no decoded picture for GOP".into())
 }
 
 fn write_idr_thumbnail(idr: &EncodedFrame, thumb_path: &Path) -> Result<(), String> {

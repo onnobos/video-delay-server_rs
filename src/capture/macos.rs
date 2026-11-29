@@ -66,6 +66,7 @@ extern "C" {
     fn vds_capture_stop();
     fn vds_capture_force_idr();
     fn vds_set_vision_enabled(enabled: bool);
+    fn vds_set_raw_tap_enabled(enabled: bool);
     fn vds_set_hotplug_callback(ctx: *mut c_void, cb: Option<VdsHotplugCallback>);
 }
 
@@ -85,6 +86,7 @@ struct CallbackState {
     on_raw_tap: Box<dyn Fn(RawTapFrame) + Send + Sync>,
     on_vision: Box<dyn Fn(u64, String) + Send + Sync>,
     logged_profile: AtomicBool,
+    cached_sps_pps: Mutex<(Option<Bytes>, Option<Bytes>)>,
 }
 
 struct HotplugState {
@@ -104,6 +106,25 @@ unsafe fn copy_optional_bytes(ptr: *const u8, len: u32) -> Option<Bytes> {
     } else {
         Some(Bytes::copy_from_slice(std::slice::from_raw_parts(ptr, len as usize)))
     }
+}
+
+unsafe fn intern_optional_bytes(
+    slot: &mut Option<Bytes>,
+    ptr: *const u8,
+    len: u32,
+) -> Option<Bytes> {
+    if len == 0 || ptr.is_null() {
+        return None;
+    }
+    let slice = std::slice::from_raw_parts(ptr, len as usize);
+    if let Some(existing) = slot.as_ref() {
+        if existing.as_ref() == slice {
+            return Some(existing.clone());
+        }
+    }
+    let fresh = Bytes::copy_from_slice(slice);
+    *slot = Some(fresh.clone());
+    Some(fresh)
 }
 
 unsafe extern "C" fn encoded_trampoline(
@@ -130,8 +151,14 @@ unsafe extern "C" fn encoded_trampoline(
     let Some(avcc_data) = copy_optional_bytes(avcc_ptr, avcc_len) else {
         return;
     };
-    let sps = copy_optional_bytes(sps_ptr, sps_len);
-    let pps = copy_optional_bytes(pps_ptr, pps_len);
+    let (sps, pps) = if !sps_ptr.is_null() && sps_len > 0 || !pps_ptr.is_null() && pps_len > 0 {
+        let mut guard = state.cached_sps_pps.lock();
+        let sps = intern_optional_bytes(&mut guard.0, sps_ptr, sps_len);
+        let pps = intern_optional_bytes(&mut guard.1, pps_ptr, pps_len);
+        (sps, pps)
+    } else {
+        (None, None)
+    };
 
     if is_keyframe && !state.logged_profile.swap(true, Ordering::Relaxed) {
         if let Some(ref s) = sps {
@@ -319,6 +346,7 @@ impl CaptureBackend for MacOsCaptureBackend {
             on_raw_tap,
             on_vision,
             logged_profile: AtomicBool::new(false),
+            cached_sps_pps: Mutex::new((None, None)),
         }));
 
         let mut name_buf = [0u8; 256];
@@ -378,6 +406,12 @@ impl CaptureBackend for MacOsCaptureBackend {
     fn set_vision_enabled(&self, enabled: bool) {
         unsafe {
             vds_set_vision_enabled(enabled);
+        }
+    }
+
+    fn set_raw_tap_enabled(&self, enabled: bool) {
+        unsafe {
+            vds_set_raw_tap_enabled(enabled);
         }
     }
 

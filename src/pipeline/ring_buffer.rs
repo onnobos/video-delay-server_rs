@@ -56,6 +56,41 @@ pub struct PlayheadFrame {
     pub buffered_seconds: f32,
 }
 
+#[derive(Debug, Clone)]
+pub struct SelectedPlayhead {
+    pub frame: Arc<EncodedFrame>,
+    pub duration_us: u64,
+    pub cv_overlay: Option<Arc<CvOverlayPayload>>,
+    pub buffering: bool,
+    pub buffered_seconds: f32,
+    pub paused: bool,
+    pub drift_us: i64,
+}
+
+impl SelectedPlayhead {
+    pub fn into_playhead_frame(self, need_annexb: bool) -> PlayheadFrame {
+        let annexb_data = if need_annexb {
+            avcc_to_annexb(
+                &self.frame.avcc_data,
+                self.frame.nalu_len_size,
+                self.frame.is_keyframe,
+                self.frame.sps.as_deref(),
+                self.frame.pps.as_deref(),
+            )
+        } else {
+            Bytes::new()
+        };
+        PlayheadFrame {
+            frame: self.frame,
+            annexb_data,
+            duration_us: self.duration_us,
+            cv_overlay: self.cv_overlay,
+            buffering: self.buffering,
+            buffered_seconds: self.buffered_seconds,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ViewerMode {
     FollowShared,
@@ -286,6 +321,27 @@ impl GopRingBuffer {
         }
     }
 
+    fn select_frame(
+        &self,
+        frame: Arc<EncodedFrame>,
+        duration_us: u64,
+        buffering: bool,
+        buffered_seconds: f32,
+        paused: bool,
+        drift_us: i64,
+    ) -> SelectedPlayhead {
+        let cv_overlay = self.resolve_cv_for(&frame);
+        SelectedPlayhead {
+            frame,
+            duration_us,
+            cv_overlay,
+            buffering,
+            buffered_seconds,
+            paused,
+            drift_us,
+        }
+    }
+
     fn build_playhead_frame(
         &self,
         frame: Arc<EncodedFrame>,
@@ -293,22 +349,8 @@ impl GopRingBuffer {
         buffering: bool,
         buffered_seconds: f32,
     ) -> PlayheadFrame {
-        let annexb_data = avcc_to_annexb(
-            &frame.avcc_data,
-            frame.nalu_len_size,
-            frame.is_keyframe,
-            frame.sps.as_deref(),
-            frame.pps.as_deref(),
-        );
-        let cv_overlay = self.resolve_cv_for(&frame);
-        PlayheadFrame {
-            frame,
-            annexb_data,
-            duration_us,
-            cv_overlay,
-            buffering,
-            buffered_seconds,
-        }
+        self.select_frame(frame, duration_us, buffering, buffered_seconds, false, 0)
+            .into_playhead_frame(true)
     }
 
     fn frame_duration_us(&self, idx: usize) -> u64 {
@@ -328,8 +370,8 @@ impl GopRingBuffer {
         (1_000_000.0 / fps as f64).round() as u64
     }
 
-    /// Advances or holds the delayed playhead and returns the `PlayheadFrame` to fan out.
-    pub fn step_playhead(&mut self) -> Option<PlayheadFrame> {
+    /// Selects the next playhead frame without performing Annex-B conversion under the write lock.
+    pub fn select_playhead(&mut self) -> Option<SelectedPlayhead> {
         if self.frames.is_empty() {
             return None;
         }
@@ -357,7 +399,7 @@ impl GopRingBuffer {
             };
             let frame = Arc::clone(&self.frames[idx]);
             let dur = self.frame_duration_us(idx);
-            return Some(self.build_playhead_frame(frame, dur, false, buffered_sec));
+            return Some(self.select_frame(frame, dur, false, buffered_sec, true, 0));
         }
 
         // Warm-up phase while buffered duration < delay_seconds: hold on oldest IDR
@@ -366,7 +408,7 @@ impl GopRingBuffer {
             let frame = Arc::clone(&self.frames[idr_idx]);
             let dur = self.frame_duration_us(idr_idx);
             self.last_emitted_seq = frame.seq;
-            return Some(self.build_playhead_frame(frame, dur, true, buffered_sec));
+            return Some(self.select_frame(frame, dur, true, buffered_sec, false, 0));
         }
 
         // If a delay slider jump or resume requested snapping, jump straight to nearest IDR
@@ -376,7 +418,7 @@ impl GopRingBuffer {
             let frame = Arc::clone(&self.frames[idr_idx]);
             let dur = self.frame_duration_us(idr_idx);
             self.last_emitted_seq = frame.seq;
-            return Some(self.build_playhead_frame(frame, dur, false, buffered_sec));
+            return Some(self.select_frame(frame, dur, false, buffered_sec, false, 0));
         }
 
         // Normal sequential advance toward `newest_pts - target_delay_us`
@@ -386,8 +428,8 @@ impl GopRingBuffer {
             .partition_point(|f| f.pts_us <= target_pts)
             .saturating_sub(1);
 
-        let next_idx = if self.last_emitted_seq == 0 {
-            self.nearest_idr_idx(target_idx)
+        let (next_idx, snapped) = if self.last_emitted_seq == 0 {
+            (self.nearest_idr_idx(target_idx), true)
         } else {
             let next_pos = self
                 .frames
@@ -395,9 +437,9 @@ impl GopRingBuffer {
             if next_pos < self.frames.len() {
                 // If drift behind target_pts exceeds 1.0s (e.g. burst or delay reduced), snap to IDR
                 if (target_pts - self.frames[next_pos].pts_us) > 1_000_000 {
-                    self.nearest_idr_idx(target_idx)
+                    (self.nearest_idr_idx(target_idx), true)
                 } else if self.frames[next_pos].pts_us <= target_pts + 35_000 {
-                    next_pos
+                    (next_pos, false)
                 } else {
                     // Wait until target timestamp catches up
                     return None;
@@ -409,8 +451,14 @@ impl GopRingBuffer {
 
         let frame = Arc::clone(&self.frames[next_idx]);
         let dur = self.frame_duration_us(next_idx);
+        let drift_us = if snapped { 0 } else { target_pts - frame.pts_us };
         self.last_emitted_seq = frame.seq;
-        Some(self.build_playhead_frame(frame, dur, false, buffered_sec))
+        Some(self.select_frame(frame, dur, false, buffered_sec, false, drift_us))
+    }
+
+    /// Advances or holds the delayed playhead and returns the `PlayheadFrame` to fan out.
+    pub fn step_playhead(&mut self) -> Option<PlayheadFrame> {
+        self.select_playhead().map(|s| s.into_playhead_frame(true))
     }
 
     pub fn last_emitted_seq(&self) -> u64 {
@@ -462,6 +510,23 @@ impl GopRingBuffer {
         cursor.awaiting_keyframe = false;
         cursor.last_step_instant = Instant::now();
         Some(self.build_playhead_frame(frame, scaled_clamped, false, self.buffered_seconds()))
+    }
+
+    /// Returns lightweight telemetry metadata (without Annex-B payload) for a sequence number.
+    pub fn telemetry_frame_for_seq(&self, seq: u64) -> Option<PlayheadFrame> {
+        if self.frames.is_empty() {
+            return None;
+        }
+        let idx = self
+            .frames
+            .partition_point(|f| f.seq < seq)
+            .min(self.frames.len() - 1);
+        let frame = Arc::clone(&self.frames[idx]);
+        let dur = self.frame_duration_us(idx);
+        Some(
+            self.select_frame(frame, dur, false, self.buffered_seconds(), false, 0)
+                .into_playhead_frame(false),
+        )
     }
 
     /// Seeks a viewer cursor backward/forward by `delta_seconds` and snaps to nearest IDR.

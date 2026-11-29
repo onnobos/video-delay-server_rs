@@ -1,5 +1,6 @@
 use super::MediaPlugin;
 use crate::pipeline::ring_buffer::PlayheadFrame;
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 use parking_lot::RwLock;
@@ -135,16 +136,12 @@ pub fn build_flv_avc_video_tag(is_keyframe: bool, avcc_data: &[u8]) -> Bytes {
     out.freeze()
 }
 
-struct ActiveRtmpSession {
-    tx: mpsc::Sender<Arc<PlayheadFrame>>,
-    task: tokio::task::JoinHandle<()>,
-}
-
 pub struct RtmpPlugin {
     enabled: AtomicBool,
     cfg: RwLock<RtmpConfig>,
     status: Arc<RwLock<String>>,
-    session: Mutex<Option<ActiveRtmpSession>>,
+    active_tx: ArcSwapOption<mpsc::Sender<Arc<PlayheadFrame>>>,
+    session_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Default for RtmpPlugin {
@@ -159,13 +156,15 @@ impl RtmpPlugin {
             enabled: AtomicBool::new(false),
             cfg: RwLock::new(RtmpConfig::default()),
             status: Arc::new(RwLock::new("disabled".to_string())),
-            session: Mutex::new(None),
+            active_tx: ArcSwapOption::empty(),
+            session_task: Mutex::new(None),
         }
     }
 
     async fn disconnect(&self) {
-        if let Some(sess) = self.session.lock().await.take() {
-            sess.task.abort();
+        self.active_tx.store(None);
+        if let Some(task) = self.session_task.lock().await.take() {
+            task.abort();
         }
     }
 
@@ -379,7 +378,8 @@ impl RtmpPlugin {
                         };
                         last_video_ts_ms = ts_ms;
 
-                        // Keep silent AAC-LC audio stream synchronized so YouTube/Twitch ingest accepts video
+                        // Keep silent AAC-LC audio stream synchronized so YouTube/Twitch ingest accepts video,
+                        // batching TCP writes and flushing once per video frame.
                         loop {
                             let audio_ms = ((audio_sample_count * 1000) / 44_100) as u32;
                             if audio_ms > ts_ms {
@@ -390,7 +390,7 @@ impl RtmpPlugin {
                                 RtmpTimestamp::new(audio_ms),
                                 true,
                             ) {
-                                if flush_results(&mut stream, vec![r]).await.is_err() {
+                                if write_results_unflushed(&mut stream, vec![r]).await.is_err() {
                                     *status_arc.write() = "error: RTMP audio write failed".into();
                                     return;
                                 }
@@ -433,12 +433,13 @@ impl RtmpPlugin {
             }
         });
 
-        *self.session.lock().await = Some(ActiveRtmpSession { tx, task });
+        self.active_tx.store(Some(Arc::new(tx)));
+        *self.session_task.lock().await = Some(task);
         Ok(())
     }
 }
 
-async fn flush_results(
+async fn write_results_unflushed(
     stream: &mut Box<dyn AsyncRtmpStream>,
     results: Vec<ClientSessionResult>,
 ) -> Result<(), String> {
@@ -450,6 +451,14 @@ async fn flush_results(
                 .map_err(|e| format!("RTMP write error: {e}"))?;
         }
     }
+    Ok(())
+}
+
+async fn flush_results(
+    stream: &mut Box<dyn AsyncRtmpStream>,
+    results: Vec<ClientSessionResult>,
+) -> Result<(), String> {
+    write_results_unflushed(stream, results).await?;
     stream.flush().await.map_err(|e| format!("RTMP flush error: {e}"))
 }
 
@@ -517,6 +526,10 @@ impl MediaPlugin for RtmpPlugin {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    fn wants_encoded_frames(&self) -> bool {
+        true
+    }
+
     fn status_summary(&self) -> String {
         self.status.read().clone()
     }
@@ -580,8 +593,7 @@ impl MediaPlugin for RtmpPlugin {
         if !self.is_enabled() {
             return;
         }
-        let tx_opt = self.session.lock().await.as_ref().map(|s| s.tx.clone());
-        if let Some(tx) = tx_opt {
+        if let Some(tx) = self.active_tx.load().as_deref() {
             let _ = tx.try_send(playhead);
         }
     }

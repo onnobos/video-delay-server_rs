@@ -66,6 +66,7 @@ bool vds_capture_start(
 void vds_capture_stop(void);
 void vds_capture_force_idr(void);
 void vds_set_vision_enabled(bool enabled);
+void vds_set_raw_tap_enabled(bool enabled);
 void vds_set_hotplug_callback(void* ctx, VdsHotplugCallback cb);
 
 #endif

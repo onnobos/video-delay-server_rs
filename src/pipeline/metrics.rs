@@ -115,7 +115,7 @@ impl MetricsTracker {
         }
     }
 
-    pub fn record_capture(&self, luma_mean: f32, frame_hash: u64) {
+    pub fn record_capture(&self, luma_mean: f32, frame_hash: u64) -> f32 {
         let mut g = self.inner.lock();
         g.cap_fps.record();
         g.total_captured += 1;
@@ -126,6 +126,7 @@ impl MetricsTracker {
             g.last_hash = frame_hash;
             g.identical_hash_streak = 0;
         }
+        g.cap_fps.fps()
     }
 
     pub fn record_tx(&self) {
@@ -169,5 +170,19 @@ impl MetricsTracker {
             total_captured: g.total_captured,
             ram_mb: (g.cached_ram_mb * 10.0).round() / 10.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_capture_returns_cap_fps() {
+        let tracker = MetricsTracker::new();
+        assert_eq!(tracker.record_capture(120.0, 1), 0.0);
+        std::thread::sleep(Duration::from_millis(40));
+        let fps = tracker.record_capture(120.0, 2);
+        assert!(fps > 0.0 && fps <= 120.0, "expected valid fps, got {fps}");
     }
 }

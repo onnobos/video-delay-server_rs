@@ -62,6 +62,7 @@ pub trait CaptureBackend: Send + Sync {
     fn stop(&self);
     fn force_idr(&self);
     fn set_vision_enabled(&self, _enabled: bool) {}
+    fn set_raw_tap_enabled(&self, _enabled: bool) {}
     fn set_hotplug_callback(&self, _cb: Box<dyn Fn(bool) + Send + Sync>) {}
 }
 

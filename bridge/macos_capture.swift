@@ -6,20 +6,41 @@ import CoreMedia
 import CoreImage
 import Vision
 
+private struct EncodedFrameMeta {
+    var seq: UInt64 = 0
+    var ptsUs: Int64 = 0
+    var luma: Float = 128.0
+    var hash: UInt64 = 0
+}
+
 private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     static let shared = CaptureController()
+
+    private static let deviceColorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let forceKeyFrameProps: CFDictionary = [
+        kVTEncodeFrameOptionKey_ForceKeyFrame as String: true
+    ] as CFDictionary
 
     private let queue = DispatchQueue(label: "vds.capture.queue", qos: .userInteractive)
     private let rawTapQueue = DispatchQueue(label: "vds.rawtap.queue", qos: .utility)
     private let visionQueue = DispatchQueue(label: "vds.vision.queue", qos: .userInitiated)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private lazy var ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let rawTapStateLock = NSLock()
+    private var rawTapEnabled = false
     private var rawTapBusy = false
-    private var rawTapBuffer = [UInt8](repeating: 0, count: 640 * 360 * 4)
+    private var rawTapBuffer: [UInt8] = []
+    private var scratchAvcc: [UInt8] = []
+    private let metaRing: UnsafeMutablePointer<EncodedFrameMeta>
 
     private let visionStateLock = NSLock()
     private var visionEnabled = false
     private var visionBusy = false
+    private lazy var visionPoseReq = VNDetectHumanBodyPoseRequest()
+    private lazy var visionRectReq: VNDetectHumanRectanglesRequest = {
+        let req = VNDetectHumanRectanglesRequest()
+        req.upperBodyOnly = false
+        return req
+    }()
 
     private var session: AVCaptureSession?
     private var vtSession: VTCompressionSession?
@@ -31,8 +52,14 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
     private var targetWidth: UInt32 = 1280
     private var targetHeight: UInt32 = 720
     private var targetFps: UInt32 = 30
-    private var lastSubmittedPtsUs: Int64 = -1
+    private var nextAllowedPtsUs: Int64 = -1
     private var forceNextIdr = true
+
+    private override init() {
+        self.metaRing = UnsafeMutablePointer<EncodedFrameMeta>.allocate(capacity: 64)
+        self.metaRing.initialize(repeating: EncodedFrameMeta(), count: 64)
+        super.init()
+    }
 
     private var ctx: UnsafeMutableRawPointer?
     private var onEncoded: VdsEncodedCallback?
@@ -86,6 +113,12 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
         visionStateLock.unlock()
     }
 
+    func setRawTapEnabled(_ enabled: Bool) {
+        rawTapStateLock.lock()
+        rawTapEnabled = enabled
+        rawTapStateLock.unlock()
+    }
+
     func registerHotplug(ctx: UnsafeMutableRawPointer?, cb: VdsHotplugCallback?) {
         self.hotplugCtx = ctx
         self.onHotplug = cb
@@ -125,7 +158,7 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
         self.onVision = visCb
         self.seq = 0
         self.rawCapCount = 0
-        self.lastSubmittedPtsUs = -1
+        self.nextAllowedPtsUs = -1
         self.forceNextIdr = true
 
         guard configureVideoToolbox(width: width, height: height, fps: self.targetFps, bitrate: bitrate, gop: self.gopFrames) else {
@@ -218,6 +251,8 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
         onEncoded = nil
         onRawTap = nil
         onVision = nil
+        rawTapBuffer.removeAll(keepingCapacity: false)
+        scratchAvcc.removeAll(keepingCapacity: false)
     }
 
     func requestIDR() { queue.async { self.forceNextIdr = true } }
@@ -241,6 +276,7 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
         )
         guard status == noErr, let vt else { return false }
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 1))
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: gop))
@@ -261,32 +297,35 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
 
         rawCapCount += 1
         let minStepUs = Int64(1_000_000 / UInt64(max(1, targetFps)))
-        if lastSubmittedPtsUs >= 0 && (ptsUs - lastSubmittedPtsUs) < (minStepUs * 85 / 100) {
+        let jitterTolUs = minStepUs * 35 / 100
+        if nextAllowedPtsUs < 0 {
+            nextAllowedPtsUs = ptsUs + minStepUs
+        } else if ptsUs + jitterTolUs < nextAllowedPtsUs {
             return
+        } else if (ptsUs - nextAllowedPtsUs) > minStepUs * 3 {
+            nextAllowedPtsUs = ptsUs + minStepUs
+        } else {
+            nextAllowedPtsUs = max(nextAllowedPtsUs + minStepUs, ptsUs + minStepUs - jitterTolUs)
         }
-        lastSubmittedPtsUs = ptsUs
         seq += 1
 
         let (luma, hash) = sampleLumaAndHash(pb)
 
-        var frameProps: [String: Any] = [:]
-        if forceNextIdr || (seq % UInt64(gopFrames) == 1) {
-            frameProps[kVTEncodeFrameOptionKey_ForceKeyFrame as String] = true
+        let wantIdr = forceNextIdr || (seq % UInt64(gopFrames) == 1)
+        if wantIdr {
             forceNextIdr = false
         }
 
-        let meta = UnsafeMutablePointer<(UInt64, Int64, Float, UInt64)>.allocate(capacity: 1)
-        meta.initialize(to: (seq, ptsUs, luma, hash))
+        let slot = metaRing.advanced(by: Int(seq & 63))
+        slot.pointee = EncodedFrameMeta(seq: seq, ptsUs: ptsUs, luma: luma, hash: hash)
 
         let encStatus = VTCompressionSessionEncodeFrame(
             vt, imageBuffer: pb, presentationTimeStamp: pts,
             duration: CMTime(value: 1, timescale: Int32(max(1, targetFps))),
-            frameProperties: frameProps.isEmpty ? nil : frameProps as CFDictionary,
-            sourceFrameRefcon: meta, infoFlagsOut: nil
+            frameProperties: wantIdr ? Self.forceKeyFrameProps : nil,
+            sourceFrameRefcon: slot, infoFlagsOut: nil
         )
         if encStatus != noErr {
-            meta.deinitialize(count: 1)
-            meta.deallocate()
             return
         }
 
@@ -328,7 +367,7 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
 
     private func scheduleDownscaledRawTap(pb: CVPixelBuffer, seq: UInt64, ptsUs: Int64, luma: Float, cb: VdsRawTapCallback) {
         rawTapStateLock.lock()
-        if rawTapBusy {
+        if !rawTapEnabled || rawTapBusy {
             rawTapStateLock.unlock()
             return
         }
@@ -344,6 +383,10 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
             }
             guard let currentCtx = self.ctx else { return }
             let tw = 640, th = 360
+            let needed = tw * th * 4
+            if self.rawTapBuffer.count != needed {
+                self.rawTapBuffer = [UInt8](repeating: 0, count: needed)
+            }
             let img = CIImage(cvPixelBuffer: pb)
             let sx = CGFloat(tw) / max(1.0, img.extent.width)
             let sy = CGFloat(th) / max(1.0, img.extent.height)
@@ -351,7 +394,7 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
             self.ciContext.render(
                 scaled, toBitmap: &self.rawTapBuffer, rowBytes: tw * 4,
                 bounds: CGRect(x: 0, y: 0, width: tw, height: th),
-                format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()
+                format: .RGBA8, colorSpace: Self.deviceColorSpace
             )
             self.rawTapBuffer.withUnsafeBufferPointer { ptr in
                 cb(currentCtx, seq, ptsUs, UInt32(tw), UInt32(th), ptr.baseAddress, UInt32(self.rawTapBuffer.count), luma)
@@ -377,9 +420,8 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
             }
             guard let currentCtx = self.ctx else { return }
 
-            let poseReq = VNDetectHumanBodyPoseRequest()
-            let rectReq = VNDetectHumanRectanglesRequest()
-            rectReq.upperBodyOnly = false
+            let poseReq = self.visionPoseReq
+            let rectReq = self.visionRectReq
             let handler = VNImageRequestHandler(cvPixelBuffer: pb, orientation: .up, options: [:])
             do {
                 try handler.perform([poseReq, rectReq])
@@ -442,9 +484,7 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
 
     fileprivate func handleEncoded(status: OSStatus, refcon: UnsafeMutableRawPointer?, sampleBuffer: CMSampleBuffer?) {
         guard let refcon else { return }
-        let meta = refcon.assumingMemoryBound(to: (UInt64, Int64, Float, UInt64).self)
-        let (fSeq, fPtsUs, fLuma, fHash) = meta.move()
-        meta.deallocate()
+        let meta = refcon.assumingMemoryBound(to: EncodedFrameMeta.self).pointee
 
         guard status == noErr, let sb = sampleBuffer,
               let block = CMSampleBufferGetDataBuffer(sb),
@@ -458,10 +498,11 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
         }
 
         var naluLenSize: Int32 = 4
-        var spsData = Data(), ppsData = Data()
+        var spsPtr: UnsafePointer<UInt8>?
+        var spsLen = 0
+        var ppsPtr: UnsafePointer<UInt8>?
+        var ppsLen = 0
         if let fmt = CMSampleBufferGetFormatDescription(sb) {
-            var spsPtr: UnsafePointer<UInt8>?, spsLen = 0
-            var ppsPtr: UnsafePointer<UInt8>?, ppsLen = 0
             CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
                 fmt, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr,
                 parameterSetSizeOut: &spsLen, parameterSetCountOut: nil, nalUnitHeaderLengthOut: &naluLenSize
@@ -471,31 +512,52 @@ private final class CaptureController: NSObject, AVCaptureVideoDataOutputSampleB
                     fmt, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr,
                     parameterSetSizeOut: &ppsLen, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil
                 )
-                if let s = spsPtr, spsLen > 0 { spsData = Data(bytes: s, count: spsLen) }
-                if let p = ppsPtr, ppsLen > 0 { ppsData = Data(bytes: p, count: ppsLen) }
+            } else {
+                spsPtr = nil
+                spsLen = 0
             }
         }
 
-        let totalLen = CMBlockBufferGetDataLength(block)
+        var totalLen = 0
+        var lenAtOffset = 0
+        var dataPtr: UnsafeMutablePointer<CChar>?
+        let dpErr = CMBlockBufferGetDataPointer(
+            block,
+            atOffset: 0,
+            lengthAtOffsetOut: &lenAtOffset,
+            totalLengthOut: &totalLen,
+            dataPointerOut: &dataPtr
+        )
         guard totalLen > 0 else { return }
-        var avcc = Data(count: totalLen)
-        let copyErr = avcc.withUnsafeMutableBytes { dst in
+
+        if dpErr == kCMBlockBufferNoErr, lenAtOffset >= totalLen, let rawPtr = dataPtr {
+            let avccPtr = UnsafeRawPointer(rawPtr).assumingMemoryBound(to: UInt8.self)
+            encCb(
+                self.ctx, meta.seq, meta.ptsUs, isKeyframe, targetWidth, targetHeight, UInt8(clamping: naluLenSize),
+                avccPtr, UInt32(totalLen),
+                spsPtr, UInt32(spsLen),
+                ppsPtr, UInt32(ppsLen),
+                meta.luma, meta.hash
+            )
+            return
+        }
+
+        if scratchAvcc.count < totalLen {
+            scratchAvcc = [UInt8](repeating: 0, count: totalLen)
+        }
+        let copyErr = scratchAvcc.withUnsafeMutableBytes { dst in
             CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: totalLen, destination: dst.baseAddress!)
         }
         guard copyErr == kCMBlockBufferNoErr else { return }
 
-        avcc.withUnsafeBytes { avccBuf in
-            spsData.withUnsafeBytes { spsBuf in
-                ppsData.withUnsafeBytes { ppsBuf in
-                    encCb(
-                        self.ctx, fSeq, fPtsUs, isKeyframe, targetWidth, targetHeight, UInt8(clamping: naluLenSize),
-                        avccBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(avcc.count),
-                        spsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(spsData.count),
-                        ppsBuf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt32(ppsData.count),
-                        fLuma, fHash
-                    )
-                }
-            }
+        scratchAvcc.withUnsafeBufferPointer { buf in
+            encCb(
+                self.ctx, meta.seq, meta.ptsUs, isKeyframe, targetWidth, targetHeight, UInt8(clamping: naluLenSize),
+                buf.baseAddress, UInt32(totalLen),
+                spsPtr, UInt32(spsLen),
+                ppsPtr, UInt32(ppsLen),
+                meta.luma, meta.hash
+            )
         }
     }
 }
@@ -559,6 +621,9 @@ public func vds_capture_force_idr() { CaptureController.shared.requestIDR() }
 
 @_cdecl("vds_set_vision_enabled")
 public func vds_set_vision_enabled(enabled: Bool) { CaptureController.shared.setVisionEnabled(enabled) }
+
+@_cdecl("vds_set_raw_tap_enabled")
+public func vds_set_raw_tap_enabled(enabled: Bool) { CaptureController.shared.setRawTapEnabled(enabled) }
 
 @_cdecl("vds_set_hotplug_callback")
 public func vds_set_hotplug_callback(ctx: UnsafeMutableRawPointer?, cb: VdsHotplugCallback?) {

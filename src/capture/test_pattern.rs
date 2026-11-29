@@ -1,11 +1,43 @@
 use super::{annexb_to_avcc, EncodedPacket, RawTapFrame};
 use bytes::Bytes;
 use openh264::encoder::{Encoder, EncoderConfig};
-use openh264::formats::YUVBuffer;
+use openh264::formats::YUVSource;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+struct BorrowedYuv420<'a> {
+    data: &'a [u8],
+    width: usize,
+    height: usize,
+}
+
+impl YUVSource for BorrowedYuv420<'_> {
+    fn dimensions(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    fn strides(&self) -> (usize, usize, usize) {
+        (self.width, self.width / 2, self.width / 2)
+    }
+
+    fn y(&self) -> &[u8] {
+        &self.data[..self.width * self.height]
+    }
+
+    fn u(&self) -> &[u8] {
+        let y_len = self.width * self.height;
+        let uv_len = y_len / 4;
+        &self.data[y_len..y_len + uv_len]
+    }
+
+    fn v(&self) -> &[u8] {
+        let y_len = self.width * self.height;
+        let uv_len = y_len / 4;
+        &self.data[y_len + uv_len..y_len + uv_len * 2]
+    }
+}
 
 pub struct TestPatternRunner {
     stop_flag: Arc<AtomicBool>,
@@ -22,6 +54,7 @@ impl TestPatternRunner {
         bitrate_bps: u32,
         gop_frames: u32,
         raw_tap_stride: u32,
+        raw_tap_enabled: Arc<AtomicBool>,
         on_encoded: Arc<dyn Fn(EncodedPacket) + Send + Sync>,
         on_raw_tap: Arc<dyn Fn(RawTapFrame) + Send + Sync>,
     ) -> Result<Self, String> {
@@ -46,23 +79,28 @@ impl TestPatternRunner {
             .spawn(move || {
                 let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
                 let start_instant = Instant::now();
+                let mut next_deadline = start_instant + frame_interval;
                 let mut seq: u64 = 0;
                 let mut yuv_bytes = vec![0u8; (w * h * 3 / 2) as usize];
+                init_static_smpte_yuv420(&mut yuv_bytes, w as usize, h as usize);
                 let mut cached_sps: Option<Bytes> = None;
                 let mut cached_pps: Option<Bytes> = None;
 
                 while !stop_clone.load(Ordering::Relaxed) {
-                    let tick_start = Instant::now();
                     seq += 1;
 
                     let (luma_mean, frame_hash) =
-                        fill_smpte_yuv420(&mut yuv_bytes, w as usize, h as usize, seq);
+                        update_ticker_and_hash(&mut yuv_bytes, w as usize, h as usize, seq);
 
                     if idr_clone.swap(false, Ordering::Relaxed) || (seq % gop as u64 == 1) {
                         encoder.force_intra_frame();
                     }
 
-                    let yuv_buf = YUVBuffer::from_vec(yuv_bytes.clone(), w as usize, h as usize);
+                    let yuv_buf = BorrowedYuv420 {
+                        data: &yuv_bytes,
+                        width: w as usize,
+                        height: h as usize,
+                    };
                     match encoder.encode(&yuv_buf) {
                         Ok(bitstream) => {
                             let annexb = bitstream.to_vec();
@@ -99,7 +137,10 @@ impl TestPatternRunner {
                                 });
                             }
 
-                            if raw_tap_stride > 0 && seq.is_multiple_of(raw_tap_stride as u64) {
+                            if raw_tap_stride > 0
+                                && raw_tap_enabled.load(Ordering::Relaxed)
+                                && seq.is_multiple_of(raw_tap_stride as u64)
+                            {
                                 let rgba = render_downscaled_smpte_rgba(640, 360, seq);
                                 on_raw_tap(RawTapFrame {
                                     seq,
@@ -116,9 +157,14 @@ impl TestPatternRunner {
                         }
                     }
 
-                    let elapsed = tick_start.elapsed();
-                    if elapsed < frame_interval {
-                        thread::sleep(frame_interval - elapsed);
+                    let now = Instant::now();
+                    if let Some(rem) = next_deadline.checked_duration_since(now) {
+                        thread::sleep(rem);
+                        next_deadline += frame_interval;
+                    } else if now.duration_since(next_deadline) > frame_interval * 3 {
+                        next_deadline = now + frame_interval;
+                    } else {
+                        next_deadline += frame_interval;
                     }
                 }
             })
@@ -160,27 +206,18 @@ const SMPTE_YUV: [(u8, u8, u8); 7] = [
     (35, 212, 114),  // Blue
 ];
 
-fn fill_smpte_yuv420(buf: &mut [u8], w: usize, h: usize, seq: u64) -> (f32, u64) {
+fn init_static_smpte_yuv420(buf: &mut [u8], w: usize, h: usize) {
     let y_len = w * h;
     let uv_w = w / 2;
     let uv_h = h / 2;
     let u_offset = y_len;
     let v_offset = y_len + uv_w * uv_h;
 
-    let marker_x = ((seq * 12) as usize) % w.max(1);
-    let marker_w = (w / 24).max(16);
-
     for row in 0..h {
         let row_base = row * w;
-        let in_ticker = row >= h * 3 / 4 && row < h * 7 / 8;
         for col in 0..w {
             let bar_idx = (col * 7 / w).min(6);
-            let mut y = SMPTE_YUV[bar_idx].0;
-            if in_ticker {
-                let dist = col.abs_diff(marker_x);
-                y = if dist < marker_w { 235 } else { 24 };
-            }
-            buf[row_base + col] = y;
+            buf[row_base + col] = SMPTE_YUV[bar_idx].0;
         }
     }
 
@@ -192,6 +229,19 @@ fn fill_smpte_yuv420(buf: &mut [u8], w: usize, h: usize, seq: u64) -> (f32, u64)
             let (_, u, v) = if in_ticker { (24, 128, 128) } else { SMPTE_YUV[bar_idx] };
             buf[u_offset + uv_base + col] = u;
             buf[v_offset + uv_base + col] = v;
+        }
+    }
+}
+
+fn update_ticker_and_hash(buf: &mut [u8], w: usize, h: usize, seq: u64) -> (f32, u64) {
+    let marker_x = ((seq * 12) as usize) % w.max(1);
+    let marker_w = (w / 24).max(16);
+
+    for row in (h * 3 / 4)..(h * 7 / 8) {
+        let row_base = row * w;
+        for col in 0..w {
+            let dist = col.abs_diff(marker_x);
+            buf[row_base + col] = if dist < marker_w { 235 } else { 24 };
         }
     }
 

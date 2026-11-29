@@ -180,3 +180,27 @@ fn per_viewer_dvr_seek_slowmo_and_window_export() {
     assert!(win[0].is_keyframe);
     assert_eq!(win.last().unwrap().seq, 90);
 }
+
+#[test]
+fn lazy_annexb_selection_and_drift_sign() {
+    let mut rb = GopRingBuffer::new(1, 3600, 64 * 1024 * 1024);
+    for seq in 1..=90 {
+        let is_idr = (seq - 1) % 15 == 0;
+        rb.push(make_frame(seq, (seq as i64 - 1) * 33_333, is_idr, 128));
+    }
+
+    let sel_no_annexb = rb.select_playhead().expect("initial select");
+    let pf_skipped = sel_no_annexb.into_playhead_frame(false);
+    assert!(pf_skipped.annexb_data.is_empty(), "Annex-B skipped when not needed");
+
+    let sel_with_annexb = rb.select_playhead().expect("next select");
+    assert!(sel_with_annexb.drift_us >= 0, "Normal step drift stays bounded and non-negative");
+    let pf_built = sel_with_annexb.into_playhead_frame(true);
+    assert!(!pf_built.annexb_data.is_empty(), "Annex-B built when needed");
+
+    // Simulate camera running slightly ahead/behind after emitting frame seq
+    rb.push(make_frame(91, 90 * 33_333, true, 128));
+    rb.push(make_frame(92, 91 * 33_333 + 120_000, false, 128));
+    let behind = rb.select_playhead().expect("behind select");
+    assert!(behind.drift_us > 0, "Falling behind target delay yields positive drift_us");
+}

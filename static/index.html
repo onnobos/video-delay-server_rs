@@ -2,226 +2,460 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Video Delay Server v3.1 (Rust + VideoToolbox)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Video Delay Server</title>
   <link rel="stylesheet" href="/static/app.css" />
 </head>
 <body>
-  <header>
-    <h1>Video Delay Server <span id="camBadge" style="color:#8ea0b8;font-weight:400;">— Idle (camera off)</span></h1>
-    <nav class="nav-links">
-      <a href="/">Live Delay</a>
-      <a href="/gallery">Recordings &amp; Clips</a>
+  <header class="topbar">
+    <div class="brand-wrap">
+      <span class="brand-mark">VDS</span>
+      <span id="topStatusDot" class="status-dot"></span>
+      <span id="camBadge" class="cam-subtitle">Idle</span>
+    </div>
+
+    <nav class="nav-tabs" aria-label="Primary workspaces">
+      <button type="button" class="nav-tab active" data-tab="server">Server</button>
+      <button type="button" class="nav-tab" data-tab="watch">Watch</button>
+      <button type="button" class="nav-tab" data-tab="recordings">
+        <span>Recordings</span>
+        <span id="recCountBadge" class="tab-count">0</span>
+      </button>
     </nav>
+
+    <div class="topbar-right">
+      <span id="topStatePill" class="topbar-state-pill">IDLE</span>
+    </div>
   </header>
 
-  <main class="layout">
-    <div>
-      <section class="stage" id="stage">
-        <div id="stageViewport" class="stage-viewport">
-          <video id="videoPlayer" autoplay playsinline muted></video>
-          <canvas id="overlayCanvas"></canvas>
-          <canvas id="telestrationCanvas"></canvas>
+  <!-- ═══════════════════════════════════════════════════════════════════════════
+       1. SERVER MAINTENANCE & HEALTH
+       ═══════════════════════════════════════════════════════════════════════════ -->
+  <section id="tab-server" class="tab-panel active">
+    <div class="page-shell">
+      <div class="hero-bar">
+        <div class="hero-top">
+          <div class="hero-status">
+            <span id="heroStatusDot" class="status-dot"></span>
+            <div>
+              <div id="statState" class="hero-state-label">Idle</div>
+              <div id="heroCamSub" class="hero-sub">Camera off — verify checks or start streaming</div>
+            </div>
+          </div>
+          <div class="hero-actions">
+            <button id="streamBtn" class="btn-primary" type="button">Start Stream</button>
+            <button id="goWatchBtn" type="button">Open Watch</button>
+            <button id="diagBtn" type="button">Doctor</button>
+            <button id="testPatBtn" type="button">Test Pattern</button>
+          </div>
         </div>
-        <button id="zoomPill" class="stage-zoom-pill" type="button" title="Reset Zoom (1x)">1.0x · Reset</button>
-        <div id="stageToast" class="stage-toast"></div>
-        <button id="fsEnterCornerBtn" class="stage-fs-enter-btn" type="button" title="Full Screen (F)">Full Screen</button>
-        <div class="stage-fs-controls" id="fsControls">
-          <button type="button" data-dvr-seek="-10">-10s</button>
-          <button type="button" data-dvr-speed="0.25">0.25x</button>
-          <button type="button" data-dvr-speed="0.5">0.5x</button>
-          <button type="button" data-dvr-speed="1">1x</button>
-          <button type="button" data-dvr-step="-1">-1f</button>
-          <button type="button" data-dvr-step="1">+1f</button>
-          <button type="button" data-dvr-live="1">Live Delay</button>
-          <button id="fsSnapBtn" type="button">Snapshot</button>
-          <button id="fsClipBtn" class="primary" type="button">Save Last 30s</button>
-          <button id="fsPauseBtn" class="warn" type="button">Pause</button>
-          <button id="fsExitBtn" type="button">Exit</button>
-        </div>
-      </section>
 
-      <div class="dvr-bar">
-        <span id="dvrBadge" class="dvr-status-pill">Live Delay</span>
-        <button type="button" data-dvr-seek="-15">-15s</button>
-        <button type="button" data-dvr-seek="-5">-5s</button>
-        <button type="button" data-dvr-speed="0.25">0.25x</button>
-        <button type="button" data-dvr-speed="0.5">0.5x</button>
-        <button type="button" data-dvr-speed="1" class="active-pill">1x</button>
-        <button type="button" data-dvr-step="-1">-1f</button>
-        <button type="button" data-dvr-step="1">+1f</button>
-        <button type="button" data-dvr-live="1">Live Delay</button>
-        <div class="dvr-sep"></div>
-        <div class="tel-tools">
-          <button type="button" data-tel-tool="off" class="active-pill">Draw: Off</button>
-          <button type="button" data-tel-tool="pen">Pen</button>
-          <button type="button" data-tel-tool="line">Line</button>
-          <button type="button" data-tel-tool="angle">Angle</button>
-          <input id="telColor" type="color" value="#facc15" title="Drawing color" />
-          <button id="telUndoBtn" type="button">Undo</button>
-          <button id="telClearBtn" type="button">Clear</button>
+        <div class="metric-strip">
+          <div class="metric-chip"><span>Capture FPS</span><strong id="statCap">0.0</strong></div>
+          <div class="metric-chip"><span>WebRTC FPS</span><strong id="statRtc">0.0</strong></div>
+          <div class="metric-chip"><span>Server RAM</span><strong id="statRam">0.0 MB</strong></div>
+          <div class="metric-chip"><span>WebRTC RTT</span><strong id="statRtt">—</strong></div>
+          <div class="metric-chip"><span>Bitrate</span><strong id="statKbps">—</strong></div>
+        </div>
+      </div>
+
+      <div id="diagPanel" class="diag-panel">
+        <div class="diag-panel-head">
+          <span class="panel-title">Diagnostics &amp; Logs</span>
+          <button id="diagCloseBtn" type="button" style="min-height:28px;padding:3px 10px;font-size:0.76rem;">Hide</button>
+        </div>
+        <pre id="diagOut" class="diag-out"></pre>
+      </div>
+
+      <div class="swiss-grid">
+        <div class="panel">
+          <h2 class="panel-title">Camera &amp; Capture</h2>
+          <label class="field">Camera Source
+            <div class="field-inline">
+              <select id="cameraSelect"></select>
+              <button id="refreshCamBtn" class="btn-icon" type="button" title="Refresh cameras" aria-label="Refresh cameras">
+                <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+              </button>
+            </div>
+          </label>
+          <div class="field-grid-2">
+            <label class="field">Resolution
+              <select id="selRes">
+                <option value="1280x720">1280×720 (720p)</option>
+                <option value="1920x1080">1920×1080 (1080p)</option>
+                <option value="3840x2160">3840×2160 (4K)</option>
+              </select>
+            </label>
+            <label class="field">Target FPS
+              <select id="selFps">
+                <option value="15">15 FPS</option>
+                <option value="30">30 FPS</option>
+                <option value="60">60 FPS</option>
+              </select>
+            </label>
+          </div>
+          <label class="field">Video Delay (seconds, 1–120)
+            <div class="field-inline">
+              <input id="serverDelayInput" type="number" min="1" max="120" step="1" value="5" inputmode="numeric" />
+              <button id="applyServerDelayBtn" type="button">Set Delay</button>
+            </div>
+          </label>
+          <label class="field">Encoder Bitrate (<span id="bitrateLbl" class="mono">5.0</span> Mbps)
+            <input id="rngBitrate" class="swiss-range" type="range" min="1000000" max="20000000" step="500000" value="5000000" />
+          </label>
+          <button id="applyCaptureBtn" class="btn-primary" type="button">Apply Capture Settings</button>
+        </div>
+
+        <div class="panel">
+          <h2 class="panel-title">Video Overlays</h2>
+          <label class="toggle-row">
+            <span>Show Timestamp<span class="toggle-sub">Capture clock watermark</span></span>
+            <label class="switch"><input id="chkTimestamp" type="checkbox" checked /><span class="slider"></span></label>
+          </label>
+          <label class="toggle-row">
+            <span>Show FPS<span class="toggle-sub">Measured encoder frame rate</span></span>
+            <label class="switch"><input id="chkFps" type="checkbox" checked /><span class="slider"></span></label>
+          </label>
+          <label class="toggle-row">
+            <span>Show Camera Name<span class="toggle-sub">Active input label</span></span>
+            <label class="switch"><input id="chkCamName" type="checkbox" /><span class="slider"></span></label>
+          </label>
+          <label class="toggle-row">
+            <span>Show AI Overlays<span class="toggle-sub">Pose skeletons &amp; boxes</span></span>
+            <label class="switch"><input id="chkCv" type="checkbox" checked /><span class="slider"></span></label>
+          </label>
+          <label class="toggle-row">
+            <span>Hide Overlays Locally<span class="toggle-sub">Clean picture on this device only</span></span>
+            <label class="switch"><input id="chkLocalHide" type="checkbox" /><span class="slider"></span></label>
+          </label>
+        </div>
+
+        <div class="panel integrations-panel">
+          <h2 class="panel-title">Integrations &amp; Advanced</h2>
+          <details class="accordion">
+            <summary>Apple Vision ANE (Pose &amp; Motion Auto-Clip)</summary>
+            <div class="accordion-body">
+              <label class="toggle-row">
+                <span>Enable Apple Vision ANE Pose</span>
+                <label class="switch"><input id="chkVisionAne" type="checkbox" /><span class="slider"></span></label>
+              </label>
+              <label class="toggle-row">
+                <span>Auto-Clip on Motion</span>
+                <label class="switch"><input id="chkVisionClip" type="checkbox" /><span class="slider"></span></label>
+              </label>
+              <label class="field">Motion Threshold (<span id="visionThreshLbl" class="mono">0.08</span>)
+                <input id="rngVisionThresh" class="swiss-range" type="range" min="0.02" max="0.35" step="0.01" value="0.08" />
+              </label>
+              <button id="saveVisionBtn" type="button">Save Vision ANE</button>
+            </div>
+          </details>
+
+          <details class="accordion">
+            <summary>YouTube / Twitch Live Streaming (RTMP / RTMPS)</summary>
+            <div class="accordion-body">
+              <label class="field">Platform Preset
+                <select id="rtmpPlatform">
+                  <option value="youtube">YouTube Live (RTMP)</option>
+                  <option value="youtube_tls">YouTube Live (RTMPS TLS)</option>
+                  <option value="twitch">Twitch (RTMP)</option>
+                  <option value="custom">Custom RTMP / RTMPS</option>
+                </select>
+              </label>
+              <label class="field">RTMP Server URL<input id="rtmpUrl" type="text" value="rtmp://a.rtmp.youtube.com/live2" /></label>
+              <label class="field">Stream Key<input id="rtmpKey" type="password" placeholder="Paste YouTube or Twitch stream key" /></label>
+              <label class="toggle-row">
+                <span>Enable Live RTMP Output</span>
+                <label class="switch"><input id="chkRtmp" type="checkbox" /><span class="slider"></span></label>
+              </label>
+              <div id="rtmpStatusLbl" class="mono" style="font-size:0.75rem;color:var(--dim);">Status: disabled</div>
+              <button id="saveRtmpBtn" class="btn-primary" type="button">Apply RTMP Config</button>
+            </div>
+          </details>
+
+          <details class="accordion">
+            <summary>WHIP WebRTC Egress</summary>
+            <div class="accordion-body">
+              <label class="field">WHIP Endpoint URL<input id="whipEndpoint" type="text" placeholder="https://..." /></label>
+              <label class="field">WHIP Bearer Token<input id="whipToken" type="password" placeholder="Optional bearer token" /></label>
+              <label class="toggle-row">
+                <span>Enable WHIP Streaming</span>
+                <label class="switch"><input id="chkWhip" type="checkbox" /><span class="slider"></span></label>
+              </label>
+              <button id="saveWhipBtn" type="button">Apply WHIP Config</button>
+            </div>
+          </details>
+
+          <details class="accordion">
+            <summary>API Auth Token &amp; Server Logs</summary>
+            <div class="accordion-body">
+              <label class="field">Server API Token (stored in this browser)
+                <input id="apiTokenInput" type="password" placeholder="Bearer token if configured" />
+              </label>
+              <div class="field-inline">
+                <button id="saveTokenBtn" type="button">Save Token</button>
+                <button id="viewLogsBtn" type="button">Tail Logs</button>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <div class="panel integrations-panel">
+          <h2 class="panel-title">System &amp; Power</h2>
+          <div class="toggle-row" style="border-bottom:none;">
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;font-weight:600;">
+                <span>Auto-Start on Mac Login</span>
+                <span id="autostartBadge" class="badge-off">OFF</span>
+              </div>
+              <span class="toggle-sub">Runs LaunchAgent automatically on macOS startup</span>
+            </div>
+            <label class="switch" title="Switch auto-start on Mac startup on or off">
+              <input id="chkAutostart" type="checkbox" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="danger-zone">
+            <span class="danger-zone-label">Host machine controls (use after saving or stopping stream)</span>
+            <div class="danger-zone-btns">
+              <button id="restartMacBtn" type="button">Restart Mac</button>
+              <button id="shutdownMacBtn" class="btn-danger" type="button">Shutdown Mac</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>
+  </section>
 
-    <aside class="sidebar">
-      <div class="card">
-        <h2>Delay &amp; Playback</h2>
-        <div class="row" style="margin-bottom:10px;">
-          <button id="streamBtn" class="success">Start Streaming</button>
-        </div>
-        <div style="display:flex;justify-content:space-between;margin-bottom:4px;">
-          <span>Delay: <strong id="delayLabel">5s</strong></span>
-          <span id="bufferLabel" style="color:#8ea0b8;">0.0s buffered</span>
-        </div>
-        <input id="delaySlider" type="range" min="1" max="120" value="5" />
-        <div class="delay-quick-row">
-          <button type="button" data-delay-delta="-5">-5s</button>
-          <button type="button" data-delay-delta="-1">-1s</button>
-          <button type="button" data-delay-delta="1">+1s</button>
-          <button type="button" data-delay-delta="5">+5s</button>
-        </div>
-        <div class="delay-quick-row">
-          <button type="button" data-delay-set="5">5s</button>
-          <button type="button" data-delay-set="15">15s</button>
-          <button type="button" data-delay-set="30">30s</button>
-          <button type="button" data-delay-set="60">60s</button>
-        </div>
-        <div class="row" style="margin-top:10px;">
-          <button id="pauseBtn" class="warn">Pause</button>
-          <button id="clipBtn" class="primary">Save Last 30s</button>
-        </div>
-        <div class="row">
-          <button id="recBtn" class="success">Start Recording</button>
-          <button id="snapBtn">Snapshot</button>
-        </div>
-        <div class="row">
-          <button id="fsBtn">Full Screen</button>
+  <!-- ═══════════════════════════════════════════════════════════════════════════
+       2. VIDEO VIEWING EXPERIENCE (FULLSCREEN-FIRST CINEMA PLAYER)
+       ═══════════════════════════════════════════════════════════════════════════ -->
+  <section id="tab-watch" class="tab-panel">
+    <section class="stage" id="stage">
+      <div id="stageViewport" class="stage-viewport">
+        <video id="videoPlayer" autoplay playsinline muted></video>
+        <canvas id="overlayCanvas"></canvas>
+        <canvas id="telestrationCanvas"></canvas>
+      </div>
+
+      <div id="idleStageCard" class="idle-stage-card">
+        <div class="idle-stage-title">Stream Idle</div>
+        <div class="idle-stage-sub">Start the camera stream when you are ready to watch delayed playback.</div>
+        <div style="display:flex;gap:8px;margin-top:4px;">
+          <button id="watchStartBtn" class="btn-primary" type="button">Start Stream</button>
+          <button id="watchToServerBtn" type="button">Server</button>
         </div>
       </div>
 
-      <div class="card">
-        <h2>Camera &amp; Overlays</h2>
-        <select id="cameraSelect" style="margin-bottom:10px;"></select>
-        <label class="toggle"><span>Show Timestamp</span><input id="chkTimestamp" type="checkbox" checked /></label>
-        <label class="toggle"><span>Show FPS</span><input id="chkFps" type="checkbox" checked /></label>
-        <label class="toggle"><span>Show Camera Name</span><input id="chkCamName" type="checkbox" /></label>
-        <label class="toggle"><span>Show AI Overlays</span><input id="chkCv" type="checkbox" checked /></label>
-        <label class="toggle"><span>Local Hide All Overlays</span><input id="chkLocalHide" type="checkbox" /></label>
-      </div>
+      <div id="stageToast" class="stage-toast"></div>
 
-      <div class="card">
-        <h2>Live Telemetry</h2>
-        <div class="stat-grid">
-          <div class="stat-pill"><span>Capture FPS</span><strong id="statCap">0.0</strong></div>
-          <div class="stat-pill"><span>WebRTC FPS</span><strong id="statRtc">0.0</strong></div>
-          <div class="stat-pill"><span>Server RAM</span><strong id="statRam">0.0 MB</strong></div>
-          <div class="stat-pill"><span>Status</span><strong id="statState">Idle</strong></div>
-          <div class="stat-pill"><span>WebRTC RTT</span><strong id="statRtt">—</strong></div>
-          <div class="stat-pill"><span>Bitrate</span><strong id="statKbps">—</strong></div>
+      <!-- Top Floating Minimal HUD -->
+      <div id="watchTopHud" class="hud-top">
+        <div class="hud-group">
+          <button id="dvrBadge" class="hud-status-pill" type="button" data-dvr-live="1" title="Return to Live Delay">LIVE DELAY</button>
+          <button id="zoomPill" class="stage-zoom-pill" type="button" title="Reset Zoom (1x)">1.0x · Reset</button>
+        </div>
+
+        <div class="hud-group">
+          <button id="fsSnapBtn" class="icon-pill" type="button" title="Take Snapshot" aria-label="Take Snapshot">
+            <svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+          </button>
+          <button id="fsClipBtn" class="icon-pill" type="button" title="Save Highlight Clip" aria-label="Save Highlight Clip">
+            <svg viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+            <span id="clipDurBadge" class="clip-sec-badge">30s</span>
+          </button>
+          <button id="hudDrawToggleBtn" class="icon-pill" type="button" title="Drawing Tools" aria-label="Drawing Tools">
+            <svg viewBox="0 0 24 24"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="M2 2l7.586 7.586"/></svg>
+          </button>
+          <button id="fsEnterCornerBtn" class="icon-pill" type="button" title="Full Screen (F)" aria-label="Full Screen">
+            <svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          </button>
+          <button id="fsExitBtn" class="icon-pill" type="button" title="Exit Full Screen (Esc)" aria-label="Exit Full Screen">
+            <svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          </button>
         </div>
       </div>
 
-      <details class="card">
-        <summary>Settings, Vision ANE &amp; Plugins</summary>
-        <div class="drawer-fields">
-          <label>Resolution
-            <select id="selRes">
-              <option value="1280x720">1280x720 (720p)</option>
-              <option value="1920x1080">1920x1080 (1080p)</option>
-              <option value="3840x2160">3840x2160 (4K)</option>
-            </select>
-          </label>
-          <label>Target FPS
-            <select id="selFps">
-              <option value="15">15 FPS</option>
-              <option value="30">30 FPS</option>
-              <option value="60">60 FPS</option>
-            </select>
-          </label>
-          <label>Bitrate (<span id="bitrateLbl">5.0</span> Mbps)
-            <input id="rngBitrate" type="range" min="1000000" max="20000000" step="500000" value="5000000" />
-          </label>
-          <label class="toggle"><span>Record on Stream</span><input id="chkRecOnStream" type="checkbox" /></label>
-          <button id="applyCaptureBtn" class="primary" type="button">Apply Capture Settings</button>
+      <!-- Collapsible Floating Telestration Tools -->
+      <div id="telFloatingBar" class="hud-tel-bar" aria-label="Drawing tools">
+        <button type="button" class="icon-pill" data-tel-tool="pen" title="Freehand Pen" aria-label="Freehand Pen">
+          <svg viewBox="0 0 24 24"><path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
+        </button>
+        <button type="button" class="icon-pill" data-tel-tool="line" title="Straight Line" aria-label="Straight Line">
+          <svg viewBox="0 0 24 24"><line x1="5" y1="19" x2="19" y2="5"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/></svg>
+        </button>
+        <button type="button" class="icon-pill" data-tel-tool="angle" title="3-Point Angle Protractor" aria-label="Angle Protractor">
+          <svg viewBox="0 0 24 24"><path d="M20 19H5L16 5"/><path d="M10 19a5 5 0 0 0-2-4"/></svg>
+        </button>
+        <input id="telColor" type="color" value="#fafafa" title="Stroke color" aria-label="Stroke color" />
+        <button id="telUndoBtn" type="button" class="icon-pill" title="Undo stroke" aria-label="Undo">
+          <svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+        </button>
+        <button id="telClearBtn" type="button" class="icon-pill" title="Clear drawings" aria-label="Clear">
+          <svg viewBox="0 0 24 24"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+        </button>
+        <button type="button" class="icon-pill active-pill" data-tel-tool="off" title="Stop drawing" aria-label="Stop drawing">
+          <svg viewBox="0 0 24 24"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+      </div>
 
-          <hr style="border:0;border-top:1px solid var(--border);margin:4px 0;" />
-          <label class="toggle"><span>Apple Vision ANE Pose</span><input id="chkVisionAne" type="checkbox" /></label>
-          <label class="toggle"><span>Vision Auto-Clip on Motion</span><input id="chkVisionClip" type="checkbox" /></label>
-          <label>Motion Threshold (<span id="visionThreshLbl">0.08</span>)
-            <input id="rngVisionThresh" type="range" min="0.02" max="0.35" step="0.01" value="0.08" />
-          </label>
-          <button id="saveVisionBtn" type="button">Save Vision ANE</button>
-
-          <hr style="border:0;border-top:1px solid var(--border);margin:4px 0;" />
-          <label>Live Stream Platform (YouTube / Twitch)
-            <select id="rtmpPlatform">
-              <option value="youtube">YouTube Live (RTMP)</option>
-              <option value="youtube_tls">YouTube Live (RTMPS TLS)</option>
-              <option value="twitch">Twitch (RTMP)</option>
-              <option value="custom">Custom RTMP / RTMPS</option>
-            </select>
-          </label>
-          <label>RTMP Server URL<input id="rtmpUrl" type="text" value="rtmp://a.rtmp.youtube.com/live2" /></label>
-          <label>Stream Key<input id="rtmpKey" type="password" placeholder="Paste YouTube or Twitch stream key" /></label>
-          <label class="toggle"><span>Stream Live to YouTube / Twitch</span><input id="chkRtmp" type="checkbox" /></label>
-          <div id="rtmpStatusLbl" style="font-size:0.75rem;color:#8ea0b8;">Status: disabled</div>
-          <button id="saveRtmpBtn" class="primary" type="button">Apply YouTube / Twitch Stream</button>
-
-          <hr style="border:0;border-top:1px solid var(--border);margin:4px 0;" />
-          <label>WHIP Endpoint URL<input id="whipEndpoint" type="text" placeholder="https://..." /></label>
-          <label>WHIP Bearer Token<input id="whipToken" type="password" placeholder="Optional bearer token" /></label>
-          <label class="toggle"><span>Enable WHIP Streaming</span><input id="chkWhip" type="checkbox" /></label>
-          <button id="saveWhipBtn" type="button">Apply WHIP Config</button>
-
-          <hr style="border:0;border-top:1px solid var(--border);margin:4px 0;" />
-          <label>Server API Token (saved locally)<input id="apiTokenInput" type="password" placeholder="Bearer token if configured" /></label>
-          <div class="row">
-            <button id="saveTokenBtn" type="button">Save Token</button>
-            <button id="viewLogsBtn" type="button">Tail Logs</button>
-          </div>
+      <!-- Bottom Floating Minimalist Transport Dock -->
+      <div class="hud-dock" id="fsControls">
+        <div class="hud-slider-row">
+          <span id="delayLabel" class="hud-delay-tag">5s</span>
+          <input id="delaySlider" type="range" min="1" max="120" value="5" aria-label="Delay seconds" />
+          <span id="bufferLabel" class="hud-buffer-tag">0.0s</span>
         </div>
-      </details>
 
-      <div class="card">
-        <h2>Diagnostics &amp; Power</h2>
-        <div class="autostart-box">
+        <div class="hud-transport-row">
+          <button type="button" class="icon-pill mono-label" data-dvr-step="-1" title="Step back 1 frame" aria-label="Previous frame">-1f</button>
+          <button id="fsPauseBtn" class="icon-pill hud-play-btn" type="button" title="Pause / Play" aria-label="Pause">
+            <svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" fill="currentColor" stroke="none"/></svg>
+          </button>
+          <button type="button" class="icon-pill mono-label" data-dvr-step="1" title="Step forward 1 frame" aria-label="Next frame">+1f</button>
+
+          <span class="hud-sep"></span>
+
+          <button type="button" class="icon-pill mono-label" data-dvr-speed="0.25" title="0.25x slow motion" aria-label="0.25x speed">0.25x</button>
+          <button type="button" class="icon-pill mono-label" data-dvr-speed="0.5" title="0.5x slow motion" aria-label="0.5x speed">0.5x</button>
+          <button type="button" class="icon-pill mono-label active-pill" data-dvr-speed="1" title="1x speed" aria-label="1x speed">1x</button>
+          <button type="button" class="icon-pill" data-dvr-live="1" title="Return to Live Delay" aria-label="Return to Live Delay">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="2.5" fill="currentColor" stroke="none"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49"/><path d="M7.76 16.24a6 6 0 0 1 0-8.49"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M4.93 19.07a10 10 0 0 1 0-14.14"/></svg>
+          </button>
+        </div>
+      </div>
+    </section>
+  </section>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════════
+       3. RECORDINGS & CLIPPING SETTINGS
+       ═══════════════════════════════════════════════════════════════════════════ -->
+  <section id="tab-recordings" class="tab-panel">
+    <div class="page-shell">
+      <div class="rec-settings-card">
+        <div class="rec-setting-group">
           <div>
-            <div class="autostart-title">
-              <span>Auto-Start on Mac Startup</span>
-              <span id="autostartBadge" class="badge-off">OFF</span>
+            <div class="panel-title" style="margin-bottom:6px;">Quick Clip Length</div>
+            <div class="seg-pills" role="group" aria-label="Quick clip duration">
+              <button type="button" data-clip-sec="15">15s</button>
+              <button type="button" data-clip-sec="30" class="active">30s</button>
+              <button type="button" data-clip-sec="60">60s</button>
             </div>
-            <div class="autostart-sub">Launches automatically when macOS logs in</div>
           </div>
-          <label class="switch" title="Switch auto-start on Mac startup on or off">
-            <input id="chkAutostart" type="checkbox" />
-            <span class="slider"></span>
+          <label style="display:flex;align-items:center;gap:10px;font-size:0.84rem;color:var(--muted);cursor:pointer;">
+            <span>Auto-Record on Stream</span>
+            <label class="switch"><input id="chkRecOnStream" type="checkbox" /><span class="slider"></span></label>
           </label>
         </div>
-        <div class="row">
-          <button id="diagBtn">Run Doctor</button>
-          <button id="testPatBtn">Test Pattern</button>
+
+        <div class="rec-setting-group">
+          <button id="recBtn" type="button">Start Recording</button>
+          <button id="clipBtn" class="btn-primary" type="button">Save 30s Clip</button>
+          <button id="refreshRecBtn" class="btn-icon" type="button" title="Refresh recordings" aria-label="Refresh recordings">
+            <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+          </button>
         </div>
-        <div class="row">
-          <button id="restartMacBtn" class="warn">Restart Mac</button>
-          <button id="shutdownMacBtn" class="danger">Shutdown</button>
-        </div>
-        <pre id="diagOut" style="font-size:0.74rem;color:#8ea0b8;white-space:pre-wrap;margin:8px 0 0;max-height:220px;overflow:auto;"></pre>
       </div>
-    </aside>
-  </main>
+
+      <div class="rec-toolbar">
+        <div class="seg-pills" role="group" aria-label="Filter library">
+          <button type="button" data-rec-filter="all" class="active">All</button>
+          <button type="button" data-rec-filter="clip">Clips</button>
+          <button type="button" data-rec-filter="recording">Recordings</button>
+        </div>
+        <span id="recSummary" class="rec-summary">0 items</span>
+      </div>
+
+      <div id="recordingsGrid" class="gallery-grid"></div>
+    </div>
+  </section>
+
+  <!-- Lightbox Video Preview Modal -->
+  <div id="videoModal" class="video-modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="video-modal-card">
+      <div class="video-modal-head">
+        <span id="modalTitle" class="video-title">Preview</span>
+        <button id="modalCloseBtn" class="btn-icon" type="button" title="Close" aria-label="Close">×</button>
+      </div>
+      <video id="modalVideo" controls playsinline></video>
+      <div class="video-modal-foot">
+        <a id="modalDownload" class="btn-link" href="#" download>Download</a>
+        <button id="modalDeleteBtn" class="btn-danger" type="button">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="appToast" class="app-toast" role="status" aria-live="polite"></div>
 
   <script>
     const stage = document.getElementById('stage');
     const stageViewport = document.getElementById('stageViewport');
     const zoomPill = document.getElementById('zoomPill');
     const stageToast = document.getElementById('stageToast');
+    const appToast = document.getElementById('appToast');
     const video = document.getElementById('videoPlayer');
     const canvas = document.getElementById('overlayCanvas');
     const ctx = canvas.getContext('2d');
     const telCanvas = document.getElementById('telestrationCanvas');
     const telCtx = telCanvas.getContext('2d');
+    const idleStageCard = document.getElementById('idleStageCard');
+    const telFloatingBar = document.getElementById('telFloatingBar');
+    const hudDrawToggleBtn = document.getElementById('hudDrawToggleBtn');
+    const fsPauseBtn = document.getElementById('fsPauseBtn');
 
+    const PAUSE_ICON_SVG = '<svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" fill="currentColor" stroke="none"/></svg>';
+    const PLAY_ICON_SVG = '<svg viewBox="0 0 24 24"><polygon points="7,4 20,12 7,20" fill="currentColor" stroke="none"/></svg>';
+
+    // ── Workspace Tab Navigation (Server default -> Watch -> Recordings) ────────
+    let activeTab = 'server';
+    let cachedVideos = [];
+    let recFilter = 'all';
+    let clipDurationSec = Number(localStorage.getItem('vds_clip_seconds') || '30');
+    if (![15, 30, 60].includes(clipDurationSec)) clipDurationSec = 30;
+
+    function syncClipDurationUi() {
+      document.querySelectorAll('[data-clip-sec]').forEach((b) => {
+        b.classList.toggle('active', Number(b.dataset.clipSec) === clipDurationSec);
+      });
+      const clipBtn = document.getElementById('clipBtn');
+      const durBadge = document.getElementById('clipDurBadge');
+      if (clipBtn) clipBtn.textContent = `Save ${clipDurationSec}s Clip`;
+      if (durBadge) durBadge.textContent = `${clipDurationSec}s`;
+    }
+    syncClipDurationUi();
+
+    function switchTab(tabName) {
+      if (!['server', 'watch', 'recordings'].includes(tabName)) tabName = 'server';
+      activeTab = tabName;
+      document.querySelectorAll('.nav-tab').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.tab === tabName);
+      });
+      document.querySelectorAll('.tab-panel').forEach((panel) => {
+        panel.classList.toggle('active', panel.id === `tab-${tabName}`);
+      });
+      if (typeof location !== 'undefined' && location.hash !== `#${tabName}` && typeof history !== 'undefined' && history.replaceState) {
+        history.replaceState(null, '', `#${tabName}`);
+      }
+      if (tabName === 'watch') {
+        setTimeout(() => {
+          syncCanvasGeometry();
+          if (video.play) video.play().catch(() => {});
+        }, 30);
+      } else if (tabName === 'recordings') {
+        loadRecordings();
+      }
+    }
+
+    document.querySelectorAll('.nav-tab').forEach((btn) => {
+      btn.onclick = () => switchTab(btn.dataset.tab);
+    });
+    document.getElementById('goWatchBtn').onclick = () => switchTab('watch');
+    document.getElementById('watchToServerBtn').onclick = () => switchTab('server');
+    if (typeof location !== 'undefined' && location.hash) {
+      const h = location.hash.replace('#', '');
+      if (['server', 'watch', 'recordings'].includes(h)) switchTab(h);
+    }
+
+    // ── Zoom, Pan & Fullscreen Engine (iPad two-finger pinch + 1-finger pan) ──
     const MIN_ZOOM = 1;
     const MAX_ZOOM = 8;
     let zoomLevel = 1;
@@ -303,11 +537,17 @@
     };
 
     let toastTimer = null;
-    function showStageToast(msg) {
-      stageToast.textContent = msg;
-      stageToast.classList.add('show');
+    function showStageToast(msg, kind = 'info') {
+      const text = String(msg || '');
+      const isErr = kind === 'error' || /error|failed|unavailable/i.test(text);
+      const target = (isFullscreenActive() || activeTab === 'watch') ? stageToast : appToast;
+      const other = target === stageToast ? appToast : stageToast;
+      other.classList.remove('show', 'is-error');
+      target.textContent = text;
+      target.classList.toggle('is-error', isErr);
+      target.classList.add('show');
       clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => stageToast.classList.remove('show'), 2600);
+      toastTimer = setTimeout(() => target.classList.remove('show'), 2600);
     }
 
     function isFullscreenActive() {
@@ -317,6 +557,7 @@
     let wantFullscreen = false;
 
     function enterFullscreen() {
+      if (activeTab !== 'watch') switchTab('watch');
       wantFullscreen = true;
       stage.classList.remove('fs-hud-hidden');
       resetStageZoom(false);
@@ -362,6 +603,7 @@
       else enterFullscreen();
     }
 
+    // ── Telemetry, Canvas Sync & Telestration ─────────────────────────────────
     const COCO_LIMBS = [
       [5, 7], [7, 9], [6, 8], [8, 10], [5, 6], [5, 11], [6, 12],
       [11, 12], [11, 13], [13, 15], [12, 14], [14, 16], [0, 1], [0, 2], [1, 3], [2, 4]
@@ -370,6 +612,8 @@
     const telemetryQueue = [];
     let latestTelemetry = null;
     let isPaused = false;
+    let viewerMode = 'follow';
+    let pauseBusy = false;
     let isRecording = false;
     let isStreaming = false;
     let pc = null;
@@ -381,7 +625,6 @@
     let lastStatsTs = 0;
     let settingsInitialized = false;
 
-    // Telestration state (normalized 0..1 coordinates)
     let telTool = 'off';
     const telShapes = [];
     let activeShape = null;
@@ -409,16 +652,21 @@
       }
       videoBox = { left: video.offsetLeft + offX, top: video.offsetTop + offY, width: drawW, height: drawH };
       const dpr = window.devicePixelRatio || 1;
+      const targetW = Math.max(1, Math.round(drawW * dpr));
+      const targetH = Math.max(1, Math.round(drawH * dpr));
       for (const c of [canvas, telCanvas]) {
         c.style.left = `${video.offsetLeft + offX}px`;
         c.style.top = `${video.offsetTop + offY}px`;
         c.style.width = `${drawW}px`;
         c.style.height = `${drawH}px`;
-        c.width = Math.max(1, Math.round(drawW * dpr));
-        c.height = Math.max(1, Math.round(drawH * dpr));
+        if (c.width !== targetW || c.height !== targetH) {
+          c.width = targetW;
+          c.height = targetH;
+        }
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       telCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      overlayDirty = true;
       if (zoomLevel > 1.001) {
         applyStageTransform(zoomLevel, panX, panY, false);
       }
@@ -476,7 +724,7 @@
         const label = `${deg.toFixed(1)}°`;
         c.font = '700 14px -apple-system, sans-serif';
         const tx = b[0] * w + 10, ty = b[1] * h - 10;
-        c.fillStyle = 'rgba(11, 15, 23, 0.8)';
+        c.fillStyle = 'rgba(9, 9, 11, 0.85)';
         c.fillRect(tx - 4, ty - 14, c.measureText(label).width + 8, 18);
         c.fillStyle = color;
         c.fillText(label, tx, ty);
@@ -513,9 +761,7 @@
     }
 
     function cancelActiveTelestrationStroke(pointerId = null) {
-      if (activeShape) {
-        activeShape = null;
-      }
+      if (activeShape) activeShape = null;
       if (pointerId !== null && telPendingAnglePointerId === pointerId && pendingAnglePts.length > 0) {
         pendingAnglePts.pop();
         telPendingAnglePointerId = null;
@@ -572,8 +818,48 @@
     telCanvas.addEventListener('pointerup', finishDraw);
     telCanvas.addEventListener('pointercancel', finishDraw);
 
+    function setTelTool(tool) {
+      telTool = tool;
+      pendingAnglePts = [];
+      telCanvas.classList.toggle('drawing-active', telTool !== 'off');
+      hudDrawToggleBtn.classList.toggle('active-pill', telTool !== 'off' || telFloatingBar.classList.contains('open'));
+      document.querySelectorAll('[data-tel-tool]').forEach((b) => {
+        b.classList.toggle('active-pill', b.dataset.telTool === tool);
+      });
+      if (tool === 'off') telFloatingBar.classList.remove('open');
+      hudDrawToggleBtn.classList.toggle('active-pill', telTool !== 'off' || telFloatingBar.classList.contains('open'));
+      redrawTelestration();
+    }
+
+    hudDrawToggleBtn.onclick = () => {
+      const opening = !telFloatingBar.classList.contains('open');
+      telFloatingBar.classList.toggle('open', opening);
+      if (opening && telTool === 'off') {
+        setTelTool('pen');
+      } else if (!opening) {
+        setTelTool('off');
+      }
+    };
+
+    document.querySelectorAll('[data-tel-tool]').forEach((btn) => {
+      btn.onclick = () => setTelTool(btn.dataset.telTool);
+    });
+
+    document.getElementById('telUndoBtn').onclick = () => {
+      if (pendingAnglePts.length > 0) pendingAnglePts.pop();
+      else telShapes.pop();
+      redrawTelestration();
+    };
+    document.getElementById('telClearBtn').onclick = () => {
+      telShapes.length = 0;
+      pendingAnglePts = [];
+      redrawTelestration();
+    };
+
+    // ── Touch / Pinch-Zoom / Pan / Single-Tap HUD Gesture Engine ──────────────
     function isHudTarget(target) {
-      return !!(target && target.closest('#fsControls, #zoomPill, #fsEnterCornerBtn, button, input, select, a'));
+      const el = target && target.nodeType === 1 ? target : (target && target.parentElement);
+      return !!(el && el.closest('#watchTopHud, #telFloatingBar, #fsControls, #zoomPill, #fsEnterCornerBtn, #fsExitBtn, #idleStageCard, button, input, select, a, label'));
     }
 
     function stageLocalPoint(clientX, clientY) {
@@ -602,8 +888,12 @@
       };
     }
 
+    function watchInteractionActive() {
+      return isFullscreenActive() || activeTab === 'watch';
+    }
+
     stage.addEventListener('pointerdown', (ev) => {
-      if (!isFullscreenActive() || isHudTarget(ev.target)) return;
+      if (!watchInteractionActive() || isHudTarget(ev.target)) return;
       if (ev.pointerType === 'mouse' && ev.button !== 0) return;
 
       const pt = stageLocalPoint(ev.clientX, ev.clientY);
@@ -614,7 +904,7 @@
         gestureHadPinch = false;
         pinchStart = null;
         panStart = { x: pt.x, y: pt.y, panX, panY, moved: false };
-      } else if (zoomPointers.size === 2) {
+      } else if (zoomPointers.size === 2 && isFullscreenActive()) {
         gestureHadPinch = true;
         panStart = null;
         const firstId = zoomPointers.keys().next().value;
@@ -624,13 +914,13 @@
     }, { capture: true });
 
     stage.addEventListener('pointermove', (ev) => {
-      if (!isFullscreenActive() || !zoomPointers.has(ev.pointerId)) return;
+      if (!watchInteractionActive() || !zoomPointers.has(ev.pointerId)) return;
       const pt = stageLocalPoint(ev.clientX, ev.clientY);
       const entry = zoomPointers.get(ev.pointerId);
       entry.x = pt.x;
       entry.y = pt.y;
 
-      if (zoomPointers.size >= 2) {
+      if (zoomPointers.size >= 2 && isFullscreenActive()) {
         if (!pinchStart) beginPinchFromPointers();
         const [p1, p2] = Array.from(zoomPointers.values());
         const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
@@ -648,7 +938,7 @@
       if (zoomPointers.size === 1 && panStart && telTool === 'off') {
         const travel = Math.hypot(pt.x - entry.startX, pt.y - entry.startY);
         if (travel >= 8) panStart.moved = true;
-        if (zoomLevel > 1.01 && panStart.moved) {
+        if (isFullscreenActive() && zoomLevel > 1.01 && panStart.moved) {
           applyStageTransform(zoomLevel, panStart.panX + (pt.x - panStart.x), panStart.panY + (pt.y - panStart.y), false);
         }
       }
@@ -663,10 +953,9 @@
 
       if (zoomPointers.size === 1) {
         pinchStart = null;
-        if (zoomLevel < 1.06) {
-          applyStageTransform(1, 0, 0, true);
-        } else if (zoomLevel > MAX_ZOOM) {
-          applyStageTransform(MAX_ZOOM, panX, panY, true);
+        if (isFullscreenActive()) {
+          if (zoomLevel < 1.06) applyStageTransform(1, 0, 0, true);
+          else if (zoomLevel > MAX_ZOOM) applyStageTransform(MAX_ZOOM, panX, panY, true);
         }
         const rem = zoomPointers.values().next().value;
         panStart = { x: rem.x, y: rem.y, panX, panY, moved: true };
@@ -679,10 +968,9 @@
         panStart = null;
         gestureHadPinch = false;
 
-        if (zoomLevel < 1.06) {
-          applyStageTransform(1, 0, 0, true);
-        } else if (zoomLevel > MAX_ZOOM) {
-          applyStageTransform(MAX_ZOOM, panX, panY, true);
+        if (isFullscreenActive()) {
+          if (zoomLevel < 1.06) applyStageTransform(1, 0, 0, true);
+          else if (zoomLevel > MAX_ZOOM) applyStageTransform(MAX_ZOOM, panX, panY, true);
         }
 
         if (
@@ -691,7 +979,7 @@
           !hadMovedPan &&
           travel < 8 &&
           telTool === 'off' &&
-          isFullscreenActive() &&
+          watchInteractionActive() &&
           !isHudTarget(ev.target)
         ) {
           stage.classList.toggle('fs-hud-hidden');
@@ -702,7 +990,6 @@
     stage.addEventListener('pointerup', handleStagePointerEnd, { capture: true });
     stage.addEventListener('pointercancel', handleStagePointerEnd, { capture: true });
 
-    // Prevent iPadOS / iOS Safari from intercepting two-finger pinch to zoom page UI
     function preventSafariGesture(ev) {
       if (isFullscreenActive()) ev.preventDefault();
     }
@@ -718,6 +1005,7 @@
     window.addEventListener('blur', () => resetStageZoomIfStuck());
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) resetStageZoomIfStuck();
+      else refreshStatusAndCameras();
     });
     function resetStageZoomIfStuck() {
       zoomPointers.clear();
@@ -727,7 +1015,6 @@
       if (zoomLevel < 1.06) applyStageTransform(1, 0, 0, true);
     }
 
-    // Optional Mac trackpad pinch-zoom / pan inside fullscreen
     stage.addEventListener('wheel', (ev) => {
       if (!isFullscreenActive() || isHudTarget(ev.target)) return;
       if (!ev.ctrlKey && zoomLevel <= 1.01) return;
@@ -745,40 +1032,36 @@
       }
     }, { passive: false });
 
-    document.querySelectorAll('[data-tel-tool]').forEach((btn) => {
-      btn.onclick = () => {
-        telTool = btn.dataset.telTool;
-        pendingAnglePts = [];
-        telCanvas.classList.toggle('drawing-active', telTool !== 'off');
-        document.querySelectorAll('[data-tel-tool]').forEach((b) => b.classList.remove('active-pill'));
-        btn.classList.add('active-pill');
-        redrawTelestration();
-      };
-    });
+    function syncPauseButtonUi() {
+      const showPlay = !isStreaming || viewerMode === 'paused' || (viewerMode === 'follow' && isPaused);
+      const label = !isStreaming ? 'Start Stream' : (showPlay ? 'Resume' : 'Pause');
+      const desiredIcon = showPlay ? 'play' : 'pause';
+      if (fsPauseBtn.dataset.iconState !== desiredIcon) {
+        fsPauseBtn.dataset.iconState = desiredIcon;
+        fsPauseBtn.innerHTML = showPlay ? PLAY_ICON_SVG : PAUSE_ICON_SVG;
+      }
+      fsPauseBtn.classList.toggle('is-paused', showPlay);
+      fsPauseBtn.title = label;
+      fsPauseBtn.setAttribute('aria-label', label);
+    }
 
-    document.getElementById('telUndoBtn').onclick = () => {
-      if (pendingAnglePts.length > 0) pendingAnglePts.pop();
-      else telShapes.pop();
-      redrawTelestration();
-    };
-    document.getElementById('telClearBtn').onclick = () => {
-      telShapes.length = 0;
-      pendingAnglePts = [];
-      redrawTelestration();
-    };
-
+    // ── Telemetry Sync & Overlay Canvas (Dirty-Tracked) ───────────────────────
     function pushTelemetry(msg) {
       msg._recvMs = performance.now();
       latestTelemetry = msg;
+      viewerMode = msg.viewer_mode || 'follow';
+      syncPauseButtonUi();
       telemetryQueue.push(msg);
       while (telemetryQueue.length > 40) telemetryQueue.shift();
 
       const badge = document.getElementById('dvrBadge');
       if (msg.viewer_mode === 'dvr' || msg.viewer_mode === 'paused') {
-        const sp = msg.viewer_mode === 'paused' ? 'Paused' : `${Number(msg.viewer_speed || 1).toFixed(2).replace(/\.00$/, '')}x`;
-        badge.textContent = `DVR ${sp} (-${Number(msg.viewer_offset_seconds || 0).toFixed(1)}s)`;
+        const sp = msg.viewer_mode === 'paused' ? 'PAUSED' : `${Number(msg.viewer_speed || 1).toFixed(2).replace(/\.00$/, '')}x`;
+        badge.textContent = `DVR ${sp} · -${Number(msg.viewer_offset_seconds || 0).toFixed(1)}s`;
+        badge.classList.add('is-dvr');
       } else {
-        badge.textContent = 'Live Delay';
+        badge.textContent = msg.buffering ? `BUFFER ${Number(msg.buffered_seconds || 0).toFixed(1)}s` : 'LIVE DELAY';
+        badge.classList.remove('is-dvr');
       }
     }
 
@@ -793,14 +1076,26 @@
       return chosen || latestTelemetry;
     }
 
+    let overlayDirty = false;
     function drawOverlays() {
       const cssW = parseFloat(canvas.style.width) || canvas.width;
       const cssH = parseFloat(canvas.style.height) || canvas.height;
-      ctx.clearRect(0, 0, cssW, cssH);
 
-      if (document.getElementById('chkLocalHide').checked) return;
+      if (document.getElementById('chkLocalHide').checked) {
+        if (overlayDirty) {
+          ctx.clearRect(0, 0, cssW, cssH);
+          overlayDirty = false;
+        }
+        return;
+      }
       const t = pickSyncedTelemetry();
-      if (!t) return;
+      if (!t) {
+        if (overlayDirty) {
+          ctx.clearRect(0, 0, cssW, cssH);
+          overlayDirty = false;
+        }
+        return;
+      }
 
       const pills = [];
       if (t.show_timestamp && t.capture_unix_ms) {
@@ -813,17 +1108,35 @@
       if (t.viewer_mode === 'dvr') pills.push(`DVR ${t.viewer_speed}x (-${t.viewer_offset_seconds}s)`);
       if (t.paused) pills.push('PAUSED');
 
-      if (pills.length > 0) {
-        ctx.font = '600 13px -apple-system, BlinkMacSystemFont, monospace';
-        const text = pills.join('  |  ');
-        const tw = ctx.measureText(text).width;
-        ctx.fillStyle = 'rgba(11, 15, 23, 0.72)';
-        ctx.fillRect(12, 12, tw + 18, 26);
-        ctx.fillStyle = t.paused ? '#f59e0b' : '#f8fafc';
-        ctx.fillText(text, 21, 29);
+      const showCv = !!(
+        t.show_cv_overlays &&
+        document.getElementById('chkCv').checked &&
+        t.cv &&
+        ((t.cv.boxes && t.cv.boxes.length > 0) || (t.cv.skeletons && t.cv.skeletons.length > 0))
+      );
+
+      if (pills.length === 0 && !showCv) {
+        if (overlayDirty) {
+          ctx.clearRect(0, 0, cssW, cssH);
+          overlayDirty = false;
+        }
+        return;
       }
 
-      if (t.show_cv_overlays && document.getElementById('chkCv').checked && t.cv) {
+      ctx.clearRect(0, 0, cssW, cssH);
+      overlayDirty = true;
+
+      if (pills.length > 0) {
+        ctx.font = '600 12px "SF Mono", Menlo, monospace';
+        const text = pills.join('  |  ');
+        const tw = ctx.measureText(text).width;
+        ctx.fillStyle = 'rgba(9, 9, 11, 0.78)';
+        ctx.fillRect(12, 62, tw + 18, 24);
+        ctx.fillStyle = t.paused ? '#f59e0b' : '#fafafa';
+        ctx.fillText(text, 21, 78);
+      }
+
+      if (showCv) {
         for (const b of (t.cv.boxes || [])) {
           const x = b.x * cssW, y = b.y * cssH, w = b.w * cssW, h = b.h * cssH;
           ctx.strokeStyle = b.color || '#22c55e';
@@ -834,12 +1147,12 @@
           const lw = ctx.measureText(lbl).width + 10;
           ctx.fillStyle = b.color || '#22c55e';
           ctx.fillRect(x, Math.max(0, y - 20), lw, 20);
-          ctx.fillStyle = '#090d16';
+          ctx.fillStyle = '#09090b';
           ctx.fillText(lbl, x + 5, Math.max(14, y - 6));
         }
         for (const sk of (t.cv.skeletons || [])) {
           const kps = sk.keypoints || [];
-          ctx.strokeStyle = '#38bdf8';
+          ctx.strokeStyle = '#fafafa';
           ctx.lineWidth = 2;
           for (const [a, b] of COCO_LIMBS) {
             if (kps[a] && kps[b] && kps[a][2] > 0.2 && kps[b][2] > 0.2) {
@@ -849,7 +1162,7 @@
               ctx.stroke();
             }
           }
-          ctx.fillStyle = '#facc15';
+          ctx.fillStyle = '#22c55e';
           for (const kp of kps) {
             if (kp[2] > 0.2) {
               ctx.beginPath();
@@ -869,36 +1182,45 @@
       requestAnimationFrame(onRaf);
     }
 
+    // ── DVR DataChannel Commands ──────────────────────────────────────────────
     function sendDvrCommand(payload) {
       if (telemetryDc && telemetryDc.readyState === 'open') {
         telemetryDc.send(JSON.stringify(payload));
       } else {
-        showStageToast('WebRTC DataChannel connecting…');
+        showStageToast('WebRTC connecting…');
       }
     }
 
-    document.querySelectorAll('[data-dvr-seek]').forEach((b) => {
-      b.onclick = () => sendDvrCommand({ cmd: 'seek', delta_seconds: Number(b.dataset.dvrSeek) });
-    });
     document.querySelectorAll('[data-dvr-speed]').forEach((b) => {
       b.onclick = () => {
         const sp = Number(b.dataset.dvrSpeed);
         sendDvrCommand({ cmd: 'set_speed', speed: sp });
-        document.querySelectorAll('[data-dvr-speed]').forEach((x) => x.classList.remove('active-pill'));
-        document.querySelectorAll(`[data-dvr-speed="${b.dataset.dvrSpeed}"]`).forEach((x) => x.classList.add('active-pill'));
+        viewerMode = 'dvr';
+        syncPauseButtonUi();
+        document.querySelectorAll('[data-dvr-speed]').forEach((x) => x.classList.toggle('active-pill', x.dataset.dvrSpeed === b.dataset.dvrSpeed));
+        showStageToast(`${sp}x speed`);
       };
     });
     document.querySelectorAll('[data-dvr-step]').forEach((b) => {
-      b.onclick = () => sendDvrCommand({ cmd: 'step', frames: Number(b.dataset.dvrStep) });
+      b.onclick = () => {
+        const f = Number(b.dataset.dvrStep);
+        sendDvrCommand({ cmd: 'step', frames: f });
+        viewerMode = 'paused';
+        syncPauseButtonUi();
+        showStageToast(f > 0 ? '+1 frame' : '-1 frame');
+      };
     });
     document.querySelectorAll('[data-dvr-live]').forEach((b) => {
       b.onclick = () => {
         sendDvrCommand({ cmd: 'follow_live' });
-        document.querySelectorAll('[data-dvr-speed]').forEach((x) => x.classList.remove('active-pill'));
-        document.querySelectorAll('[data-dvr-speed="1"]').forEach((x) => x.classList.add('active-pill'));
+        viewerMode = 'follow';
+        syncPauseButtonUi();
+        document.querySelectorAll('[data-dvr-speed]').forEach((x) => x.classList.toggle('active-pill', x.dataset.dvrSpeed === '1'));
+        showStageToast('Live Delay');
       };
     });
 
+    // ── WebRTC & Fallback Telemetry ───────────────────────────────────────────
     function connectWsTelemetryFallback() {
       if (wsFallback) return;
       const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -922,6 +1244,8 @@
       if (pc) {
         try { pc.close(); } catch (_) {}
       }
+      viewerMode = 'follow';
+      syncPauseButtonUi();
       pc = new RTCPeerConnection({ iceServers: [] });
       pc.addTransceiver('video', { direction: 'recvonly' });
 
@@ -955,6 +1279,7 @@
     }
 
     setInterval(async () => {
+      if (document.hidden) return;
       if (!pc || pc.connectionState !== 'connected') {
         document.getElementById('statRtt').textContent = '—';
         document.getElementById('statKbps').textContent = '—';
@@ -985,39 +1310,64 @@
       } catch (_) {}
     }, 2000);
 
-    async function refreshStatusAndCameras() {
-      const [stRes, camRes] = await Promise.all([fetch('/status'), fetch('/cameras')]);
+    // ── Status, Camera & Plugin Polling ───────────────────────────────────────
+    let lastActiveCamUid = '';
+
+    async function refreshStatus() {
+      const stRes = await fetch('/status');
       const st = await stRes.json();
-      const cams = await camRes.json();
 
       document.getElementById('camBadge').textContent = st.streaming
-        ? `— ${st.active_camera_name}`
-        : '— Idle (camera off)';
+        ? st.active_camera_name
+        : 'Idle';
+      document.getElementById('heroCamSub').textContent = st.streaming
+        ? `Source: ${st.active_camera_name} · ${st.settings.width}×${st.settings.height} @ ${st.settings.fps} FPS · Delay ${st.delay_seconds}s`
+        : 'Camera off — verify checks or start streaming';
+
       if (!isDraggingDelay) {
-        document.getElementById('delaySlider').value = st.delay_seconds;
-        document.getElementById('delayLabel').textContent = `${st.delay_seconds}s`;
+        delaySliderEl.value = st.delay_seconds;
+        delayLabelEl.textContent = `${st.delay_seconds}s`;
       }
-      document.getElementById('bufferLabel').textContent = `${st.buffered_seconds}s buffered`;
+      if (document.activeElement !== serverDelayInputEl) {
+        serverDelayInputEl.value = String(st.delay_seconds);
+      }
+      document.getElementById('bufferLabel').textContent = `${st.buffered_seconds}s`;
       document.getElementById('statCap').textContent = st.health.cap_fps.toFixed(1);
       document.getElementById('statRtc').textContent = st.health.rtc_fps.toFixed(1);
       document.getElementById('statRam').textContent = `${st.health.ram_mb.toFixed(1)} MB`;
-      document.getElementById('statState').textContent = st.paused ? 'Paused' : (st.streaming ? 'Streaming' : 'Idle');
+
+      const stateText = st.paused ? 'Paused' : (st.streaming ? 'Streaming' : 'Idle');
+      document.getElementById('statState').textContent = stateText;
+      document.getElementById('topStatePill').textContent = stateText.toUpperCase();
+
+      const dotCls = st.recording ? 'status-dot recording' : (st.paused ? 'status-dot paused' : (st.streaming ? 'status-dot live' : 'status-dot'));
+      document.getElementById('topStatusDot').className = dotCls;
+      document.getElementById('heroStatusDot').className = dotCls;
 
       isStreaming = st.streaming;
       isPaused = st.paused;
       isRecording = st.recording;
+      lastActiveCamUid = st.active_camera_unique_id || '';
+      idleStageCard.classList.toggle('hidden', isStreaming);
+
       const streamBtn = document.getElementById('streamBtn');
-      streamBtn.textContent = isStreaming ? 'Stop Streaming' : 'Start Streaming';
-      streamBtn.className = isStreaming ? 'danger' : 'success';
-      const pauseText = isPaused ? 'Resume' : 'Pause';
-      document.getElementById('pauseBtn').textContent = pauseText;
-      document.getElementById('fsPauseBtn').textContent = pauseText;
-      document.getElementById('recBtn').textContent = isRecording ? 'Stop Recording' : 'Start Recording';
+      streamBtn.textContent = isStreaming ? 'Stop Stream' : 'Start Stream';
+      streamBtn.className = isStreaming ? 'btn-danger' : 'btn-primary';
+
+      if (!isStreaming) {
+        viewerMode = 'follow';
+      }
+      syncPauseButtonUi();
+
+      const recBtn = document.getElementById('recBtn');
+      recBtn.textContent = isRecording ? 'Stop Recording' : 'Start Recording';
+      recBtn.className = isRecording ? 'btn-danger' : '';
 
       document.getElementById('chkTimestamp').checked = st.settings.show_timestamp;
       document.getElementById('chkFps').checked = st.settings.show_fps;
       document.getElementById('chkCamName').checked = st.settings.show_camera_name;
       document.getElementById('chkCv').checked = st.settings.show_cv_overlays;
+      document.getElementById('chkRecOnStream').checked = !!st.settings.record_on_stream;
 
       if (!settingsInitialized) {
         settingsInitialized = true;
@@ -1025,21 +1375,36 @@
         document.getElementById('selFps').value = String(st.settings.fps);
         document.getElementById('rngBitrate').value = String(st.settings.bitrate_bps);
         document.getElementById('bitrateLbl').textContent = (st.settings.bitrate_bps / 1_000_000).toFixed(1);
-        document.getElementById('chkRecOnStream').checked = !!st.settings.record_on_stream;
         document.getElementById('apiTokenInput').value = localStorage.getItem('vds_api_token') || '';
       }
 
       const sel = document.getElementById('cameraSelect');
-      if (sel.options.length !== cams.length) {
+      if (lastActiveCamUid && sel.value !== lastActiveCamUid) {
+        sel.value = lastActiveCamUid;
+      }
+    }
+
+    async function refreshCameras() {
+      const camRes = await fetch('/cameras');
+      const cams = await camRes.json();
+      const sel = document.getElementById('cameraSelect');
+      const sig = cams.map((c) => `${c.unique_id}:${c.name}`).join('|');
+      if (sel.dataset.sig !== sig) {
+        sel.dataset.sig = sig;
         sel.innerHTML = '';
         for (const c of cams) {
           const opt = document.createElement('option');
           opt.value = c.unique_id;
           opt.textContent = `[${c.index}] ${c.name} (${c.device_type})`;
-          if (c.unique_id === st.active_camera_unique_id) opt.selected = true;
+          if (c.unique_id === lastActiveCamUid) opt.selected = true;
           sel.appendChild(opt);
         }
       }
+    }
+
+    async function refreshStatusAndCameras() {
+      await refreshStatus();
+      await refreshCameras();
     }
 
     async function refreshPlugins() {
@@ -1072,22 +1437,40 @@
     }
 
     async function patchSettings(body) {
-      await fetch('/settings', {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      });
+      try {
+        const res = await fetch('/settings', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        if (!res.ok) {
+          showStageToast(`Settings error (${res.status})`, 'error');
+          return false;
+        }
+        return true;
+      } catch (err) {
+        showStageToast(`Settings failed: ${err}`, 'error');
+        return false;
+      }
     }
 
+    // ── Delay Slider & Settings Handlers ──────────────────────────────────────
     let isDraggingDelay = false;
     const delaySliderEl = document.getElementById('delaySlider');
     const delayLabelEl = document.getElementById('delayLabel');
+    const serverDelayInputEl = document.getElementById('serverDelayInput');
+    const applyServerDelayBtn = document.getElementById('applyServerDelayBtn');
 
-    function applyDelaySeconds(sec) {
-      const clamped = Math.max(1, Math.min(120, Math.round(sec)));
+    async function applyDelaySeconds(sec, showToast = false) {
+      const clamped = Math.max(1, Math.min(120, Math.round(Number(sec) || 1)));
       delaySliderEl.value = clamped;
       delayLabelEl.textContent = `${clamped}s`;
-      patchSettings({ delay_seconds: clamped });
+      serverDelayInputEl.value = String(clamped);
+      const ok = await patchSettings({ delay_seconds: clamped });
+      if (ok && showToast) {
+        showStageToast(`Delay set to ${clamped}s`);
+        refreshStatus();
+      }
     }
 
     delaySliderEl.addEventListener('pointerdown', () => { isDraggingDelay = true; });
@@ -1101,32 +1484,68 @@
       applyDelaySeconds(Number(e.target.value));
     });
 
-    document.querySelectorAll('[data-delay-delta]').forEach((btn) => {
-      btn.onclick = () => applyDelaySeconds(Number(delaySliderEl.value) + Number(btn.dataset.delayDelta));
-    });
-    document.querySelectorAll('[data-delay-set]').forEach((btn) => {
-      btn.onclick = () => applyDelaySeconds(Number(btn.dataset.delaySet));
+    applyServerDelayBtn.onclick = () => applyDelaySeconds(Number(serverDelayInputEl.value), true);
+    serverDelayInputEl.addEventListener('change', () => applyDelaySeconds(Number(serverDelayInputEl.value), true));
+    serverDelayInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        serverDelayInputEl.blur();
+        applyDelaySeconds(Number(serverDelayInputEl.value), true);
+      }
     });
 
-    document.getElementById('chkTimestamp').onchange = (e) => patchSettings({ show_timestamp: e.target.checked });
-    document.getElementById('chkFps').onchange = (e) => patchSettings({ show_fps: e.target.checked });
-    document.getElementById('chkCamName').onchange = (e) => patchSettings({ show_camera_name: e.target.checked });
-    document.getElementById('chkCv').onchange = (e) => patchSettings({ show_cv_overlays: e.target.checked });
+    document.getElementById('chkTimestamp').onchange = async (e) => {
+      if (await patchSettings({ show_timestamp: e.target.checked })) {
+        showStageToast(`Timestamp overlay ${e.target.checked ? 'ON' : 'OFF'}`);
+      }
+    };
+    document.getElementById('chkFps').onchange = async (e) => {
+      if (await patchSettings({ show_fps: e.target.checked })) {
+        showStageToast(`FPS overlay ${e.target.checked ? 'ON' : 'OFF'}`);
+      }
+    };
+    document.getElementById('chkCamName').onchange = async (e) => {
+      if (await patchSettings({ show_camera_name: e.target.checked })) {
+        showStageToast(`Camera name overlay ${e.target.checked ? 'ON' : 'OFF'}`);
+      }
+    };
+    document.getElementById('chkCv').onchange = async (e) => {
+      if (await patchSettings({ show_cv_overlays: e.target.checked })) {
+        showStageToast(`AI overlays ${e.target.checked ? 'ON' : 'OFF'}`);
+      }
+    };
+    document.getElementById('chkLocalHide').onchange = (e) => {
+      overlayDirty = true;
+      showStageToast(e.target.checked ? 'Local overlays hidden' : 'Local overlays visible');
+    };
+    document.getElementById('chkRecOnStream').onchange = async (e) => {
+      if (await patchSettings({ record_on_stream: e.target.checked })) {
+        showStageToast(e.target.checked ? 'Auto-record enabled' : 'Auto-record disabled');
+      }
+    };
 
     document.getElementById('rngBitrate').oninput = (e) => {
       document.getElementById('bitrateLbl').textContent = (Number(e.target.value) / 1_000_000).toFixed(1);
     };
     document.getElementById('applyCaptureBtn').onclick = async () => {
       const [w, h] = document.getElementById('selRes').value.split('x').map(Number);
-      await patchSettings({
+      const fps = Number(document.getElementById('selFps').value);
+      const delaySec = Math.max(1, Math.min(120, Math.round(Number(serverDelayInputEl.value) || 5)));
+      serverDelayInputEl.value = String(delaySec);
+      delaySliderEl.value = delaySec;
+      delayLabelEl.textContent = `${delaySec}s`;
+      const ok = await patchSettings({
         width: w,
         height: h,
-        fps: Number(document.getElementById('selFps').value),
+        fps,
         bitrate_bps: Number(document.getElementById('rngBitrate').value),
+        delay_seconds: delaySec,
         record_on_stream: document.getElementById('chkRecOnStream').checked,
         downscale_oversized: w <= 1280 && h <= 720
       });
-      showStageToast('Capture settings applied');
+      if (ok) {
+        showStageToast(`Capture settings applied (${w}×${h} @ ${fps} FPS, ${delaySec}s delay)`);
+      }
       refreshStatusAndCameras();
     };
 
@@ -1198,32 +1617,94 @@
       showStageToast(res.ok ? `WHIP: ${data.status}` : `WHIP error: ${data.error || res.status}`);
     };
 
+    function showDiagOutput(text) {
+      document.getElementById('diagOut').textContent = text;
+      document.getElementById('diagPanel').classList.add('visible');
+    }
+    document.getElementById('diagCloseBtn').onclick = () => {
+      document.getElementById('diagPanel').classList.remove('visible');
+    };
+
     document.getElementById('saveTokenBtn').onclick = () => {
       localStorage.setItem('vds_api_token', document.getElementById('apiTokenInput').value.trim());
-      showStageToast('API token saved locally');
+      showDiagOutput('API token saved locally in this browser.');
+      showStageToast('API token saved');
     };
     document.getElementById('viewLogsBtn').onclick = async () => {
       const res = await fetch('/logs?lines=60');
       const data = await res.json();
-      document.getElementById('diagOut').textContent = (data.lines || []).join('\n') || '(no logs yet)';
+      showDiagOutput((data.lines || []).join('\n') || '(no logs yet)');
     };
 
     document.getElementById('cameraSelect').onchange = async (e) => {
-      await fetch('/cameras/select', {
+      const opt = e.target.options[e.target.selectedIndex];
+      const res = await fetch('/cameras/select', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ unique_id: e.target.value })
       });
+      if (res.ok) {
+        showStageToast(`Camera: ${opt ? opt.textContent : e.target.value}`);
+      } else {
+        showStageToast(`Camera switch failed (${res.status})`, 'error');
+      }
       refreshStatusAndCameras();
+    };
+    document.getElementById('refreshCamBtn').onclick = async () => {
+      await refreshCameras();
+      showStageToast('Camera list refreshed');
     };
 
     async function togglePause() {
-      await fetch(isPaused ? '/stream/resume' : '/stream/pause', { method: 'POST' });
-      refreshStatusAndCameras();
+      if (pauseBusy) return;
+      pauseBusy = true;
+      try {
+        if (!isStreaming) {
+          await handleToggleStream(false);
+          return;
+        }
+        if (viewerMode === 'paused') {
+          if (telemetryDc && telemetryDc.readyState === 'open') {
+            sendDvrCommand({ cmd: 'resume' });
+            viewerMode = 'dvr';
+          }
+          if (isPaused) {
+            const res = await fetch('/stream/resume', { method: 'POST' });
+            if (res.ok) isPaused = false;
+          }
+          syncPauseButtonUi();
+          showStageToast('Resumed');
+          refreshStatus();
+          return;
+        }
+        if (viewerMode === 'dvr') {
+          if (telemetryDc && telemetryDc.readyState === 'open') {
+            sendDvrCommand({ cmd: 'pause' });
+            viewerMode = 'paused';
+            syncPauseButtonUi();
+            showStageToast('Paused');
+            return;
+          }
+        }
+        const targetPaused = !isPaused;
+        const res = await fetch(targetPaused ? '/stream/pause' : '/stream/resume', { method: 'POST' });
+        if (!res.ok) {
+          showStageToast(`Pause error (${res.status})`);
+          return;
+        }
+        isPaused = targetPaused;
+        syncPauseButtonUi();
+        showStageToast(isPaused ? 'Paused' : 'Resumed');
+        await refreshStatus();
+      } catch (err) {
+        showStageToast(`Pause failed: ${err}`);
+      } finally {
+        pauseBusy = false;
+      }
     }
 
-    async function saveLast30sClip() {
-      const payload = { seconds: 30 };
+    async function saveClip() {
+      const payload = { seconds: clipDurationSec };
       if (latestTelemetry && (latestTelemetry.viewer_mode === 'dvr' || latestTelemetry.viewer_mode === 'paused') && latestTelemetry.seq) {
         payload.end_seq = latestTelemetry.seq;
       }
@@ -1234,10 +1715,10 @@
       });
       const data = await res.json();
       const msg = res.ok
-        ? `Clip saved: ${data.filename} (${data.duration_seconds.toFixed(1)}s)`
+        ? `Saved ${data.filename} (${data.duration_seconds.toFixed(1)}s)`
         : `Clip error: ${data.error || JSON.stringify(data)}`;
-      document.getElementById('diagOut').textContent = msg;
       showStageToast(msg);
+      loadRecordings();
     }
 
     async function downloadSnapshot() {
@@ -1264,9 +1745,11 @@
       }
     }
 
-    document.getElementById('streamBtn').onclick = async () => {
+    async function handleToggleStream(switchToWatchAfterStart = false) {
       const btn = document.getElementById('streamBtn');
+      const watchBtn = document.getElementById('watchStartBtn');
       btn.disabled = true;
+      watchBtn.disabled = true;
       try {
         const res = await fetch(isStreaming ? '/stream/stop' : '/stream/start', { method: 'POST' });
         if (!res.ok) {
@@ -1274,26 +1757,38 @@
           showStageToast(`Stream error: ${err.error || res.status}`);
         } else if (!isStreaming) {
           isStreaming = true;
+          isPaused = false;
+          viewerMode = 'follow';
+          syncPauseButtonUi();
           if (!pc || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
             startWebRtc().catch(() => scheduleWebRtcReconnect());
           }
-          showStageToast('Camera & streaming started');
+          if (switchToWatchAfterStart) switchTab('watch');
+          showStageToast('Streaming started');
         } else {
-          showStageToast('Streaming & camera stopped');
+          isStreaming = false;
+          isPaused = false;
+          viewerMode = 'follow';
+          syncPauseButtonUi();
+          showStageToast('Streaming stopped');
         }
       } finally {
         btn.disabled = false;
+        watchBtn.disabled = false;
         refreshStatusAndCameras();
       }
-    };
+    }
 
-    document.getElementById('pauseBtn').onclick = togglePause;
-    document.getElementById('fsPauseBtn').onclick = togglePause;
-    document.getElementById('clipBtn').onclick = saveLast30sClip;
-    document.getElementById('fsClipBtn').onclick = saveLast30sClip;
-    document.getElementById('snapBtn').onclick = downloadSnapshot;
+    document.getElementById('streamBtn').onclick = () => handleToggleStream(false);
+    document.getElementById('watchStartBtn').onclick = () => handleToggleStream(true);
+
+    fsPauseBtn.onclick = (e) => {
+      e.stopPropagation();
+      togglePause();
+    };
+    document.getElementById('clipBtn').onclick = saveClip;
+    document.getElementById('fsClipBtn').onclick = saveClip;
     document.getElementById('fsSnapBtn').onclick = downloadSnapshot;
-    document.getElementById('fsBtn').onclick = enterFullscreen;
     document.getElementById('fsEnterCornerBtn').onclick = enterFullscreen;
     document.getElementById('fsExitBtn').onclick = exitFullscreen;
     video.addEventListener('dblclick', () => {
@@ -1302,19 +1797,184 @@
     document.addEventListener('keydown', (e) => {
       const tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-      if (e.key === 'f' || e.key === 'F') {
+      if ((activeTab === 'watch' || isFullscreenActive()) && e.key === ' ' && tag !== 'BUTTON') {
+        e.preventDefault();
+        togglePause();
+      } else if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
         toggleFullscreen();
-      } else if (e.key === 'Escape' && document.body.classList.contains('pseudo-fullscreen')) {
-        exitFullscreen();
+      } else if (e.key === 'Escape') {
+        if (document.getElementById('videoModal').classList.contains('open')) closeVideoModal();
+        else if (document.body.classList.contains('pseudo-fullscreen')) exitFullscreen();
       }
     });
 
     document.getElementById('recBtn').onclick = async () => {
       await fetch(isRecording ? '/record/stop' : '/record/start', { method: 'POST' });
-      refreshStatusAndCameras();
+      await refreshStatus();
+      loadRecordings();
     };
 
+    // ── Recordings & Clipping Settings Tab ────────────────────────────────────
+    document.querySelectorAll('[data-clip-sec]').forEach((btn) => {
+      btn.onclick = () => {
+        clipDurationSec = Number(btn.dataset.clipSec);
+        localStorage.setItem('vds_clip_seconds', String(clipDurationSec));
+        syncClipDurationUi();
+        showStageToast(`Quick clip length: ${clipDurationSec}s`);
+      };
+    });
+
+    document.querySelectorAll('[data-rec-filter]').forEach((btn) => {
+      btn.onclick = () => {
+        recFilter = btn.dataset.recFilter;
+        document.querySelectorAll('[data-rec-filter]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.recFilter === recFilter);
+        });
+        renderRecordingsGrid();
+      };
+    });
+
+    document.getElementById('refreshRecBtn').onclick = () => loadRecordings();
+
+    let modalCurrentFilename = '';
+    const videoModal = document.getElementById('videoModal');
+    const modalVideo = document.getElementById('modalVideo');
+
+    function openVideoModal(v) {
+      modalCurrentFilename = v.filename;
+      document.getElementById('modalTitle').textContent = v.filename;
+      document.getElementById('modalDownload').href = v.url;
+      document.getElementById('modalDownload').download = v.filename;
+      modalVideo.src = v.url;
+      videoModal.classList.add('open');
+      modalVideo.play().catch(() => {});
+    }
+
+    function closeVideoModal() {
+      modalVideo.pause();
+      modalVideo.removeAttribute('src');
+      modalVideo.load();
+      videoModal.classList.remove('open');
+      modalCurrentFilename = '';
+    }
+
+    document.getElementById('modalCloseBtn').onclick = closeVideoModal;
+    videoModal.onclick = (e) => {
+      if (e.target === videoModal) closeVideoModal();
+    };
+
+    async function deleteRecording(filename) {
+      if (!confirm(`Delete ${filename}?`)) return;
+      const res = await fetch(`/videos/${encodeURIComponent(filename)}`, {
+        method: 'DELETE',
+        headers: apiHeaders()
+      });
+      if (res.ok) {
+        if (modalCurrentFilename === filename) closeVideoModal();
+        loadRecordings();
+      } else {
+        alert('Delete failed (check API token in Server -> Integrations if configured)');
+      }
+    }
+
+    document.getElementById('modalDeleteBtn').onclick = () => {
+      if (modalCurrentFilename) deleteRecording(modalCurrentFilename);
+    };
+
+    function renderRecordingsGrid() {
+      const root = document.getElementById('recordingsGrid');
+      const items = cachedVideos.filter((v) => {
+        if (recFilter === 'clip') return v.filename.startsWith('clip_');
+        if (recFilter === 'recording') return v.filename.startsWith('recording_');
+        return true;
+      });
+      const totalMb = (items.reduce((acc, v) => acc + (v.size || 0), 0) / (1024 * 1024)).toFixed(1);
+      document.getElementById('recSummary').textContent = `${items.length} item${items.length === 1 ? '' : 's'} · ${totalMb} MB`;
+      document.getElementById('recCountBadge').textContent = String(cachedVideos.length);
+
+      root.innerHTML = '';
+      if (items.length === 0) {
+        root.innerHTML = '<div class="panel" style="grid-column:1/-1;text-align:center;color:var(--muted);padding:32px;">No saved clips or recordings yet.</div>';
+        return;
+      }
+
+      for (const v of items) {
+        const card = document.createElement('div');
+        card.className = 'video-card';
+
+        const thumbWrap = document.createElement('div');
+        thumbWrap.className = 'thumb-wrap';
+        thumbWrap.onclick = () => openVideoModal(v);
+
+        if (v.thumbnail_url) {
+          const img = document.createElement('img');
+          img.src = v.thumbnail_url;
+          img.alt = v.filename;
+          img.loading = 'lazy';
+          thumbWrap.appendChild(img);
+        } else {
+          const vid = document.createElement('video');
+          vid.preload = 'metadata';
+          vid.muted = true;
+          vid.src = v.url;
+          thumbWrap.appendChild(vid);
+        }
+
+        const playOverlay = document.createElement('div');
+        playOverlay.className = 'thumb-play';
+        playOverlay.innerHTML = '<span><svg viewBox="0 0 24 24" width="18" height="18"><polygon points="8,5 19,12 8,19" fill="currentColor"/></svg></span>';
+        thumbWrap.appendChild(playOverlay);
+
+        const meta = document.createElement('div');
+        meta.className = 'video-meta';
+
+        const title = document.createElement('div');
+        title.className = 'video-title';
+        title.textContent = v.filename;
+
+        const mb = (v.size / (1024 * 1024)).toFixed(2);
+        const dt = v.modified_unix ? new Date(v.modified_unix * 1000).toLocaleString() : '';
+        const sub = document.createElement('div');
+        sub.className = 'video-sub';
+        sub.textContent = dt ? `${mb} MB · ${dt}` : `${mb} MB`;
+
+        const actions = document.createElement('div');
+        actions.className = 'video-actions';
+
+        const dl = document.createElement('a');
+        dl.className = 'btn-link';
+        dl.href = v.url;
+        dl.download = v.filename;
+        dl.textContent = 'Download';
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn-danger';
+        delBtn.type = 'button';
+        delBtn.textContent = 'Delete';
+        delBtn.onclick = () => deleteRecording(v.filename);
+
+        actions.appendChild(dl);
+        actions.appendChild(delBtn);
+        meta.appendChild(title);
+        meta.appendChild(sub);
+        meta.appendChild(actions);
+        card.appendChild(thumbWrap);
+        card.appendChild(meta);
+        root.appendChild(card);
+      }
+    }
+
+    async function loadRecordings() {
+      try {
+        const res = await fetch('/videos');
+        if (!res.ok) return;
+        cachedVideos = await res.json();
+        renderRecordingsGrid();
+      } catch (_) {}
+    }
+
+    // ── Auto-Start, Diagnostics & Power ───────────────────────────────────────
     function renderAutostartUi(enabled) {
       const chk = document.getElementById('chkAutostart');
       const badge = document.getElementById('autostartBadge');
@@ -1348,35 +2008,44 @@
         if (res.ok) {
           const data = await res.json();
           renderAutostartUi(!!data.enabled);
-          const msg = data.enabled ? `Auto-start ON (${data.plist_path})` : 'Auto-start OFF';
-          document.getElementById('diagOut').textContent = msg;
-          showStageToast(data.enabled ? 'Auto-start switched ON' : 'Auto-start switched OFF');
+          showDiagOutput(data.enabled ? `Auto-start ON (${data.plist_path})` : 'Auto-start OFF');
+          showStageToast(data.enabled ? 'Auto-start enabled' : 'Auto-start disabled');
         } else {
           renderAutostartUi(!want);
-          document.getElementById('diagOut').textContent = 'Auto-start update failed (check api_token if configured)';
+          showDiagOutput('Auto-start update failed (check api_token if configured)');
+          showStageToast('Auto-start update failed', 'error');
         }
       } catch (_) {
         renderAutostartUi(!want);
-        document.getElementById('diagOut').textContent = 'Auto-start update failed (network error)';
+        showDiagOutput('Auto-start update failed (network error)');
+        showStageToast('Auto-start update failed', 'error');
       } finally {
         chk.disabled = false;
       }
     };
 
     refreshAutostart();
-    setInterval(refreshAutostart, 10000);
+    setInterval(() => {
+      if (!document.hidden) refreshAutostart();
+    }, 10000);
 
     document.getElementById('diagBtn').onclick = async () => {
       const res = await fetch('/diagnostics');
       const d = await res.json();
-      document.getElementById('diagOut').textContent = d.checks
-        .map(c => `${c.ok ? 'OK' : 'WARN'} ${c.name}: ${c.status} — ${c.detail}`)
-        .join('\n');
+      const passed = d.checks.filter((c) => c.ok).length;
+      showDiagOutput(
+        d.checks
+          .map((c) => `${c.ok ? '[OK]  ' : '[WARN]'} ${c.name}: ${c.status} — ${c.detail}`)
+          .join('\n')
+      );
+      showStageToast(`Diagnostics: ${passed}/${d.checks.length} checks passed`);
     };
 
     document.getElementById('testPatBtn').onclick = async () => {
-      await fetch('/diagnostics/test-pattern', { method: 'POST' });
-      refreshStatusAndCameras();
+      const res = await fetch('/diagnostics/test-pattern', { method: 'POST' });
+      showStageToast(res.ok ? 'Test pattern started' : `Test pattern failed (${res.status})`, res.ok ? 'info' : 'error');
+      await refreshStatusAndCameras();
+      startWebRtc().catch(() => scheduleWebRtcReconnect());
     };
 
     document.getElementById('restartMacBtn').onclick = async () => {
@@ -1394,7 +2063,13 @@
     startWebRtc().catch(() => connectWsTelemetryFallback());
     refreshStatusAndCameras();
     refreshPlugins();
-    setInterval(refreshStatusAndCameras, 2000);
+    loadRecordings();
+    setInterval(() => {
+      if (!document.hidden) refreshStatus();
+    }, 2000);
+    setInterval(() => {
+      if (!document.hidden) refreshCameras();
+    }, 30000);
   </script>
 </body>
 </html>

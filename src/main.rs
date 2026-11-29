@@ -46,13 +46,9 @@ struct Cli {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let mut cfg = AppConfig::load_or_default(&cli.config);
-    if let Some(h) = cli.host {
-        cfg.host = h;
-    }
-    if let Some(p) = cli.port {
-        cfg.port = p;
-    }
+    let cfg = AppConfig::load_or_default(&cli.config);
+    let bind_host = cli.host.unwrap_or_else(|| cfg.host.clone());
+    let bind_port = cli.port.unwrap_or(cfg.port);
 
     let _log_guards = init_logging(&cfg.recording.logs_dir);
 
@@ -121,13 +117,13 @@ async fn main() {
         tracing::info!("Server ready (idle) — camera will start on POST /stream/start");
     }
 
-    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    let bind_addr = format!("{bind_host}:{bind_port}");
     let app = build_router(AppState {
         stream: Arc::clone(&stream),
         rtc: Arc::clone(&rtc),
     });
 
-    print_qr_banner(cfg.port);
+    print_qr_banner(bind_port);
     tracing::info!("Listening on http://{bind_addr}");
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)

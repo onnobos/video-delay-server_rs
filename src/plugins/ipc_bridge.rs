@@ -4,6 +4,7 @@ use crate::pipeline::ring_buffer::{CvOverlayPayload, OverlayBox, PoseSkeleton};
 use async_trait::async_trait;
 use axum::extract::ws::{Message, WebSocket};
 use bytes::{BufMut, Bytes, BytesMut};
+use parking_lot::RwLock;
 use serde::Deserialize;
 use serde_json::Value;
 use std::fs;
@@ -59,12 +60,49 @@ pub fn default_socket_path() -> PathBuf {
         .join("plugin.sock")
 }
 
+type DemandCallback = Arc<dyn Fn() + Send + Sync>;
+
+struct ClientGuard {
+    clients: Arc<AtomicUsize>,
+    demand_cb: Arc<RwLock<Option<DemandCallback>>>,
+}
+
+impl ClientGuard {
+    fn acquire(
+        clients: &Arc<AtomicUsize>,
+        demand_cb: &Arc<RwLock<Option<DemandCallback>>>,
+    ) -> Self {
+        let prev = clients.fetch_add(1, Ordering::Relaxed);
+        if prev == 0 {
+            if let Some(ref cb) = *demand_cb.read() {
+                cb();
+            }
+        }
+        Self {
+            clients: Arc::clone(clients),
+            demand_cb: Arc::clone(demand_cb),
+        }
+    }
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        let prev = self.clients.fetch_sub(1, Ordering::Relaxed);
+        if prev == 1 {
+            if let Some(ref cb) = *self.demand_cb.read() {
+                cb();
+            }
+        }
+    }
+}
+
 pub struct IpcBridgePlugin {
     enabled: AtomicBool,
     socket_path: PathBuf,
     raw_frame_tx: broadcast::Sender<Bytes>,
     cmd_tx: mpsc::Sender<PluginCommand>,
     connected_clients: Arc<AtomicUsize>,
+    demand_cb: Arc<RwLock<Option<DemandCallback>>>,
 }
 
 impl IpcBridgePlugin {
@@ -80,9 +118,14 @@ impl IpcBridgePlugin {
             raw_frame_tx,
             cmd_tx,
             connected_clients: Arc::new(AtomicUsize::new(0)),
+            demand_cb: Arc::new(RwLock::new(None)),
         });
         plugin.spawn_unix_server();
         plugin
+    }
+
+    pub fn set_demand_callback(&self, cb: DemandCallback) {
+        *self.demand_cb.write() = Some(cb);
     }
 
     pub fn socket_path(&self) -> &PathBuf {
@@ -94,6 +137,7 @@ impl IpcBridgePlugin {
         let raw_tx = self.raw_frame_tx.clone();
         let cmd_tx = self.cmd_tx.clone();
         let clients = Arc::clone(&self.connected_clients);
+        let demand_cb = Arc::clone(&self.demand_cb);
 
         tokio::spawn(async move {
             if let Some(parent) = sock_path.parent() {
@@ -126,10 +170,10 @@ impl IpcBridgePlugin {
                         let rx = raw_tx.subscribe();
                         let c_tx = cmd_tx.clone();
                         let cnt = Arc::clone(&clients);
+                        let d_cb = Arc::clone(&demand_cb);
                         tokio::spawn(async move {
-                            cnt.fetch_add(1, Ordering::Relaxed);
+                            let _guard = ClientGuard::acquire(&cnt, &d_cb);
                             handle_unix_client(stream, rx, c_tx).await;
-                            cnt.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
                     Err(e) => {
@@ -144,7 +188,7 @@ impl IpcBridgePlugin {
     /// Handles a WebSocket `/ws/plugin` connection using binary frames for outbound RGBA8 pixels
     /// and JSON text frames for inbound `overlay` / `save_clip` commands.
     pub async fn handle_websocket(self: Arc<Self>, mut socket: WebSocket) {
-        self.connected_clients.fetch_add(1, Ordering::Relaxed);
+        let _guard = ClientGuard::acquire(&self.connected_clients, &self.demand_cb);
         let mut rx = self.raw_frame_tx.subscribe();
         let cmd_tx = self.cmd_tx.clone();
 
@@ -180,8 +224,6 @@ impl IpcBridgePlugin {
                 }
             }
         }
-
-        self.connected_clients.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -197,6 +239,14 @@ impl MediaPlugin for IpcBridgePlugin {
 
     fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn supports_raw_frames(&self) -> bool {
+        true
+    }
+
+    fn wants_raw_frames(&self) -> bool {
+        self.is_enabled() && self.connected_clients.load(Ordering::Relaxed) > 0
     }
 
     fn status_summary(&self) -> String {

@@ -2,20 +2,31 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Recordings &amp; Highlight Clips — Video Delay Server</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Recordings &amp; Clips — Video Delay Server</title>
   <link rel="stylesheet" href="/static/app.css" />
 </head>
 <body>
-  <header>
-    <h1>Recordings &amp; Highlight Clips</h1>
-    <nav class="nav-links">
-      <a href="/">Live Delay</a>
-      <a href="/gallery">Refresh</a>
+  <header class="topbar">
+    <div class="brand-wrap">
+      <span class="brand-mark">VDS</span>
+      <span class="cam-subtitle">Recordings Archive</span>
+    </div>
+
+    <nav class="nav-tabs" aria-label="Workspace links">
+      <a class="nav-tab" href="/#server">Server</a>
+      <a class="nav-tab" href="/#watch">Watch</a>
+      <a class="nav-tab active" href="/gallery">Recordings</a>
     </nav>
+
+    <div class="topbar-right">
+      <button id="refreshBtn" type="button" style="min-height:32px;padding:4px 12px;font-size:0.78rem;">Refresh</button>
+    </div>
   </header>
 
-  <main class="gallery-grid" id="gallery"></main>
+  <main class="page-shell">
+    <div id="gallery" class="gallery-grid"></div>
+  </main>
 
   <script>
     function apiHeaders() {
@@ -30,45 +41,48 @@
       root.innerHTML = '';
 
       if (videos.length === 0) {
-        root.innerHTML = '<p style="color:#8ea0b8;padding:16px;">No recordings or highlight clips saved yet.</p>';
+        root.innerHTML = '<div class="panel" style="grid-column:1/-1;text-align:center;color:var(--muted);padding:32px;">No recordings or highlight clips saved yet.</div>';
         return;
       }
 
       for (const v of videos) {
         const card = document.createElement('div');
         card.className = 'video-card';
-        const mb = (v.size / (1024 * 1024)).toFixed(2);
 
         const videoEl = document.createElement('video');
         videoEl.controls = true;
         videoEl.preload = 'none';
         videoEl.src = v.url;
+        videoEl.style.width = '100%';
+        videoEl.style.aspectRatio = '16 / 9';
+        videoEl.style.background = '#000';
         if (v.thumbnail_url) videoEl.poster = v.thumbnail_url;
 
         const meta = document.createElement('div');
         meta.className = 'video-meta';
 
         const title = document.createElement('div');
-        title.style.fontWeight = '600';
-        title.style.wordBreak = 'break-all';
+        title.className = 'video-title';
         title.textContent = v.filename;
 
+        const mb = (v.size / (1024 * 1024)).toFixed(2);
+        const dt = v.modified_unix ? new Date(v.modified_unix * 1000).toLocaleString() : '';
         const sizeEl = document.createElement('div');
-        sizeEl.style.color = '#8ea0b8';
-        sizeEl.style.margin = '4px 0 8px';
-        sizeEl.textContent = `${mb} MB`;
+        sizeEl.className = 'video-sub';
+        sizeEl.textContent = dt ? `${mb} MB · ${dt}` : `${mb} MB`;
 
         const row = document.createElement('div');
-        row.className = 'row';
+        row.className = 'video-actions';
 
         const dl = document.createElement('a');
+        dl.className = 'btn-link';
         dl.href = v.url;
         dl.download = v.filename;
         dl.textContent = 'Download';
-        dl.style.cssText = 'flex:1;text-align:center;color:#38bdf8;padding:7px;border:1px solid #243044;border-radius:7px;text-decoration:none;';
 
         const delBtn = document.createElement('button');
-        delBtn.className = 'danger';
+        delBtn.className = 'btn-danger';
+        delBtn.type = 'button';
         delBtn.textContent = 'Delete';
         delBtn.onclick = async () => {
           if (!confirm(`Delete ${v.filename}?`)) return;
@@ -91,6 +105,7 @@
       }
     }
 
+    document.getElementById('refreshBtn').onclick = loadGallery;
     loadGallery();
   </script>
 </body>

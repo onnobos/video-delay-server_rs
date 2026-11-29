@@ -62,11 +62,11 @@ enum InboundDvrCommand {
 }
 
 #[derive(Debug, Serialize)]
-struct DvrTelemetryMessage {
+struct DvrTelemetryView<'a> {
     seq: u64,
     capture_unix_ms: u64,
     fps: f32,
-    camera_name: String,
+    camera_name: &'a str,
     delay_seconds: u32,
     buffering: bool,
     buffered_seconds: f32,
@@ -79,7 +79,7 @@ struct DvrTelemetryMessage {
     viewer_speed: f32,
     viewer_offset_seconds: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cv: Option<crate::pipeline::ring_buffer::CvOverlayPayload>,
+    cv: Option<&'a crate::pipeline::ring_buffer::CvOverlayPayload>,
 }
 
 struct PeerEntry {
@@ -368,6 +368,7 @@ impl WebRtcHub {
                     };
                     let rb_arc = stream_inner.ring_buffer();
                     let mut immediate_frames: Vec<PlayheadFrame> = Vec::new();
+                    let mut telemetry_only: Option<PlayheadFrame> = None;
 
                     {
                         let rb = rb_arc.read();
@@ -418,8 +419,15 @@ impl WebRtcHub {
                                     rb.step_viewer_frames(&mut cur, frames, shared_seq);
                             }
                         }
+                        if immediate_frames.is_empty() {
+                            telemetry_only =
+                                rb.telemetry_frame_for_seq(cur.current_seq.max(shared_seq));
+                        }
                     }
 
+                    if let Some(pf) = telemetry_only {
+                        send_dvr_telemetry(&dc_inner, &stream_inner, &cursor_inner, &pf).await;
+                    }
                     for pf in immediate_frames {
                         let sample = Sample {
                             data: pf.annexb_data.clone(),
@@ -508,67 +516,78 @@ impl WebRtcHub {
             dvr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
             while !closed_for_media.load(Ordering::Relaxed) {
-                tokio::select! {
-                    msg = rx.recv() => {
-                        match msg {
-                            Ok(playhead) => {
-                                let is_follow = cursor.lock().mode == ViewerMode::FollowShared;
-                                if !is_follow {
-                                    continue;
-                                }
-                                if kf_flag.load(Ordering::Relaxed) {
-                                    if !playhead.frame.is_keyframe {
-                                        continue;
+                let cur_mode = cursor.lock().mode;
+                if matches!(cur_mode, ViewerMode::FollowShared | ViewerMode::Paused) {
+                    tokio::select! {
+                        msg = rx.recv() => {
+                            match msg {
+                                Ok(playhead) => {
+                                    {
+                                        let mut cur = cursor.lock();
+                                        if cur.mode != ViewerMode::FollowShared {
+                                            continue;
+                                        }
+                                        if kf_flag.load(Ordering::Relaxed) {
+                                            if !playhead.frame.is_keyframe {
+                                                continue;
+                                            }
+                                            kf_flag.store(false, Ordering::Relaxed);
+                                        }
+                                        cur.current_seq = playhead.frame.seq;
                                     }
-                                    kf_flag.store(false, Ordering::Relaxed);
+                                    let sample = Sample {
+                                        data: playhead.annexb_data.clone(),
+                                        duration: Duration::from_micros(playhead.duration_us.max(5_000)),
+                                        ..Default::default()
+                                    };
+                                    if video_track.write_sample(&sample).await.is_err() {
+                                        break;
+                                    }
+                                    metrics.record_rtc();
                                 }
-                                cursor.lock().current_seq = playhead.frame.seq;
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    kf_flag.store(true, Ordering::Relaxed);
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                        _ = dvr_notify.notified() => {}
+                    }
+                } else {
+                    tokio::select! {
+                        msg = rx.recv() => {
+                            match msg {
+                                Ok(_) => {}
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    kf_flag.store(true, Ordering::Relaxed);
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                        _ = dvr_tick.tick() => {
+                            let next_dvr = {
+                                let rb_arc = stream_for_media.ring_buffer();
+                                let rb = rb_arc.read();
+                                let mut cur = cursor.lock();
+                                rb.step_viewer(&mut cur)
+                            };
+                            if let Some(pf) = next_dvr {
                                 let sample = Sample {
-                                    data: playhead.annexb_data.clone(),
-                                    duration: Duration::from_micros(playhead.duration_us.max(5_000)),
+                                    data: pf.annexb_data.clone(),
+                                    duration: Duration::from_micros(pf.duration_us.max(5_000)),
                                     ..Default::default()
                                 };
                                 if video_track.write_sample(&sample).await.is_err() {
                                     break;
                                 }
                                 metrics.record_rtc();
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                kf_flag.store(true, Ordering::Relaxed);
-                            }
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                    _ = dvr_tick.tick() => {
-                        let next_dvr = {
-                            let mode = cursor.lock().mode;
-                            if mode == ViewerMode::FollowShared {
-                                None
-                            } else {
-                                let rb_arc = stream_for_media.ring_buffer();
-                                let rb = rb_arc.read();
-                                let mut cur = cursor.lock();
-                                rb.step_viewer(&mut cur)
-                            }
-                        };
-                        if let Some(pf) = next_dvr {
-                            let sample = Sample {
-                                data: pf.annexb_data.clone(),
-                                duration: Duration::from_micros(pf.duration_us.max(5_000)),
-                                ..Default::default()
-                            };
-                            if video_track.write_sample(&sample).await.is_err() {
-                                break;
-                            }
-                            metrics.record_rtc();
-                            let dc_opt = dc_slot.lock().clone();
-                            if let Some(dc) = dc_opt {
-                                send_dvr_telemetry(&dc, &stream_for_media, &cursor, &pf).await;
+                                let dc_opt = dc_slot.lock().clone();
+                                if let Some(dc) = dc_opt {
+                                    send_dvr_telemetry(&dc, &stream_for_media, &cursor, &pf).await;
+                                }
                             }
                         }
-                    }
-                    _ = dvr_notify.notified() => {
-                        // Immediate wake when DVR state transitions
+                        _ = dvr_notify.notified() => {}
                     }
                 }
             }
@@ -587,18 +606,18 @@ async fn send_dvr_telemetry(
     cursor: &Mutex<ViewerCursor>,
     pf: &PlayheadFrame,
 ) {
-    let cfg = stream.config_snapshot();
+    let cfg = stream.config_arc();
     let offset = stream.ring_buffer().read().offset_seconds_for_seq(pf.frame.seq);
     let (mode_str, speed, paused) = match cursor.lock().mode {
         ViewerMode::FollowShared => ("follow", 1.0, false),
         ViewerMode::Paused => ("paused", 0.0, true),
         ViewerMode::Playback { speed } => ("dvr", speed, false),
     };
-    let msg = DvrTelemetryMessage {
+    let msg = DvrTelemetryView {
         seq: pf.frame.seq,
         capture_unix_ms: pf.frame.capture_unix_ms,
         fps: pf.frame.measured_fps,
-        camera_name: pf.frame.camera_name.to_string(),
+        camera_name: &pf.frame.camera_name,
         delay_seconds: cfg.delay.delay_seconds,
         buffering: pf.buffering,
         buffered_seconds: (pf.buffered_seconds * 10.0).round() / 10.0,
@@ -611,7 +630,7 @@ async fn send_dvr_telemetry(
         viewer_speed: speed,
         viewer_offset_seconds: (offset * 10.0).round() / 10.0,
         cv: if cfg.overlays.show_cv_overlays {
-            pf.cv_overlay.as_deref().cloned()
+            pf.cv_overlay.as_deref()
         } else {
             None
         },

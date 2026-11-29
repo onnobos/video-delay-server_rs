@@ -130,3 +130,10 @@ async fn recorder_cleans_up_zero_frame_file_and_renders_snapshot() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn snapshot_renders_15_frame_gop_with_final_frame_rgb_only() {
+    let frames = generate_real_h264_frames(15, 320, 240);
+    let jpeg = render_snapshot_jpeg(&frames, None, false).expect("15-frame GOP snapshot");
+    assert!(jpeg.starts_with(&[0xFF, 0xD8]) && jpeg.len() > 500);
+}

@@ -1,5 +1,6 @@
 use super::MediaPlugin;
 use crate::pipeline::ring_buffer::PlayheadFrame;
+use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -46,7 +47,8 @@ pub struct WhipPlugin {
     enabled: AtomicBool,
     cfg: RwLock<WhipConfig>,
     status: RwLock<String>,
-    session: Mutex<Option<Arc<ActiveWhipSession>>>,
+    active_session: ArcSwapOption<ActiveWhipSession>,
+    session_lock: Mutex<()>,
     http: reqwest::Client,
 }
 
@@ -62,7 +64,8 @@ impl WhipPlugin {
             enabled: AtomicBool::new(false),
             cfg: RwLock::new(WhipConfig::default()),
             status: RwLock::new("disabled".to_string()),
-            session: Mutex::new(None),
+            active_session: ArcSwapOption::empty(),
+            session_lock: Mutex::new(()),
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -71,8 +74,8 @@ impl WhipPlugin {
     }
 
     async fn disconnect(&self) {
-        let prev = self.session.lock().await.take();
-        if let Some(sess) = prev {
+        let _guard = self.session_lock.lock().await;
+        if let Some(sess) = self.active_session.swap(None) {
             let _ = sess.pc.close().await;
         }
     }
@@ -188,7 +191,8 @@ impl WhipPlugin {
             track,
             awaiting_keyframe: AtomicBool::new(true),
         });
-        *self.session.lock().await = Some(active);
+        let _guard = self.session_lock.lock().await;
+        self.active_session.store(Some(active));
         Ok(())
     }
 }
@@ -205,6 +209,14 @@ impl MediaPlugin for WhipPlugin {
 
     fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn wants_encoded_frames(&self) -> bool {
+        true
+    }
+
+    fn needs_annexb(&self) -> bool {
+        true
     }
 
     fn status_summary(&self) -> String {
@@ -259,8 +271,7 @@ impl MediaPlugin for WhipPlugin {
     }
 
     async fn on_encoded_frame(&self, playhead: Arc<PlayheadFrame>) {
-        let sess = { self.session.lock().await.clone() };
-        let Some(sess) = sess else {
+        let Some(sess) = self.active_session.load_full() else {
             return;
         };
         if sess.awaiting_keyframe.load(Ordering::Relaxed) {
