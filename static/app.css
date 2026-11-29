@@ -62,6 +62,20 @@ header h1 { font-size: 1.05rem; margin: 0; }
   justify-content: center;
 }
 
+.stage-viewport {
+  position: relative;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.stage-viewport.zoom-animating {
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 #videoPlayer {
   width: 100%;
   max-height: 76vh;
@@ -109,6 +123,41 @@ header h1 { font-size: 1.05rem; margin: 0; }
   flex-wrap: wrap;
   justify-content: center;
   max-width: calc(100% - 24px);
+  transition: opacity 0.2s ease;
+}
+
+.stage-zoom-pill {
+  display: none;
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  z-index: 28;
+  flex: 0 0 auto;
+  min-width: auto;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(11, 15, 23, 0.82);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  color: #f8fafc;
+  font-size: 0.88rem;
+  font-weight: 700;
+  transition: opacity 0.2s ease;
+}
+
+#stage:fullscreen .stage-zoom-pill.visible,
+#stage:-webkit-full-screen .stage-zoom-pill.visible,
+body.pseudo-fullscreen #stage .stage-zoom-pill.visible {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#stage.fs-hud-hidden .stage-fs-controls,
+#stage.fs-hud-hidden .stage-zoom-pill {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .stage-fs-controls button {
@@ -149,6 +198,20 @@ body.pseudo-fullscreen #stage {
   border-radius: 0;
   border: none;
   background: #000;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+#stage:fullscreen .stage-viewport,
+#stage:-webkit-full-screen .stage-viewport,
+body.pseudo-fullscreen #stage .stage-viewport {
+  height: 100%;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 #stage:fullscreen #videoPlayer,

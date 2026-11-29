@@ -18,9 +18,12 @@
   <main class="layout">
     <div>
       <section class="stage" id="stage">
-        <video id="videoPlayer" autoplay playsinline muted></video>
-        <canvas id="overlayCanvas"></canvas>
-        <canvas id="telestrationCanvas"></canvas>
+        <div id="stageViewport" class="stage-viewport">
+          <video id="videoPlayer" autoplay playsinline muted></video>
+          <canvas id="overlayCanvas"></canvas>
+          <canvas id="telestrationCanvas"></canvas>
+        </div>
+        <button id="zoomPill" class="stage-zoom-pill" type="button" title="Reset Zoom (1x)">1.0x · Reset</button>
         <div id="stageToast" class="stage-toast"></div>
         <button id="fsEnterCornerBtn" class="stage-fs-enter-btn" type="button" title="Full Screen (F)">Full Screen</button>
         <div class="stage-fs-controls" id="fsControls">
@@ -210,12 +213,94 @@
 
   <script>
     const stage = document.getElementById('stage');
+    const stageViewport = document.getElementById('stageViewport');
+    const zoomPill = document.getElementById('zoomPill');
     const stageToast = document.getElementById('stageToast');
     const video = document.getElementById('videoPlayer');
     const canvas = document.getElementById('overlayCanvas');
     const ctx = canvas.getContext('2d');
     const telCanvas = document.getElementById('telestrationCanvas');
     const telCtx = telCanvas.getContext('2d');
+
+    const MIN_ZOOM = 1;
+    const MAX_ZOOM = 8;
+    let zoomLevel = 1;
+    let panX = 0;
+    let panY = 0;
+    let videoBox = { left: 0, top: 0, width: 1280, height: 720 };
+    const zoomPointers = new Map();
+    let pinchStart = null;
+    let panStart = null;
+    let gestureHadPinch = false;
+    let activeTelPointerId = null;
+    let telPendingAnglePointerId = null;
+
+    function clampPan(nextX, nextY, z) {
+      const stageW = stage.clientWidth || 1;
+      const stageH = stage.clientHeight || 1;
+      const scaledW = videoBox.width * z;
+      const scaledH = videoBox.height * z;
+      let x = nextX;
+      let y = nextY;
+
+      if (scaledW <= stageW) {
+        const cx = videoBox.left + videoBox.width / 2;
+        x = stageW / 2 - cx * z;
+      } else {
+        const minX = stageW - (videoBox.left + videoBox.width) * z;
+        const maxX = -videoBox.left * z;
+        x = Math.max(minX, Math.min(maxX, x));
+      }
+
+      if (scaledH <= stageH) {
+        const cy = videoBox.top + videoBox.height / 2;
+        y = stageH / 2 - cy * z;
+      } else {
+        const minY = stageH - (videoBox.top + videoBox.height) * z;
+        const maxY = -videoBox.top * z;
+        y = Math.max(minY, Math.min(maxY, y));
+      }
+      return { x, y };
+    }
+
+    function applyStageTransform(z, nextX, nextY, animate = false) {
+      zoomLevel = z;
+      if (Math.abs(zoomLevel - 1) < 1e-3 && !animate) {
+        panX = 0;
+        panY = 0;
+      } else {
+        const clamped = clampPan(nextX, nextY, zoomLevel);
+        panX = clamped.x;
+        panY = clamped.y;
+      }
+      stageViewport.classList.toggle('zoom-animating', animate);
+      if (Math.abs(zoomLevel - 1) < 1e-3 && Math.abs(panX) < 0.5 && Math.abs(panY) < 0.5) {
+        stageViewport.style.transform = '';
+      } else {
+        stageViewport.style.transform = `translate3d(${panX.toFixed(2)}px, ${panY.toFixed(2)}px, 0) scale(${zoomLevel.toFixed(4)})`;
+      }
+      const displayZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoomLevel));
+      const zoomed = displayZoom > 1.02;
+      zoomPill.classList.toggle('visible', zoomed && isFullscreenActive());
+      if (zoomed) {
+        zoomPill.textContent = `${displayZoom.toFixed(1)}x · Reset`;
+      }
+    }
+
+    function resetStageZoom(animate = false) {
+      zoomPointers.clear();
+      pinchStart = null;
+      panStart = null;
+      gestureHadPinch = false;
+      applyStageTransform(1, 0, 0, animate);
+      if (!animate) stageViewport.classList.remove('zoom-animating');
+    }
+
+    zoomPill.onclick = (e) => {
+      e.stopPropagation();
+      resetStageZoom(true);
+      showStageToast('1.0x');
+    };
 
     let toastTimer = null;
     function showStageToast(msg) {
@@ -229,11 +314,31 @@
       return !!(document.fullscreenElement || document.webkitFullscreenElement || document.body.classList.contains('pseudo-fullscreen'));
     }
 
-    async function enterFullscreen() {
+    let wantFullscreen = false;
+
+    function enterFullscreen() {
+      wantFullscreen = true;
+      stage.classList.remove('fs-hud-hidden');
+      resetStageZoom(false);
+      setTimeout(() => {
+        if (wantFullscreen && !document.fullscreenElement && !document.webkitFullscreenElement) {
+          document.body.classList.add('pseudo-fullscreen');
+        }
+        syncCanvasGeometry();
+      }, 100);
       try {
-        if (stage.requestFullscreen) await stage.requestFullscreen();
-        else if (stage.webkitRequestFullscreen) stage.webkitRequestFullscreen();
-        else document.body.classList.add('pseudo-fullscreen');
+        if (stage.requestFullscreen && document.fullscreenEnabled !== false) {
+          const req = stage.requestFullscreen();
+          if (req && typeof req.catch === 'function') {
+            req.catch(() => {
+              if (wantFullscreen) document.body.classList.add('pseudo-fullscreen');
+            });
+          }
+        } else if (stage.webkitRequestFullscreen && document.webkitFullscreenEnabled !== false) {
+          stage.webkitRequestFullscreen();
+        } else {
+          document.body.classList.add('pseudo-fullscreen');
+        }
       } catch (_) {
         document.body.classList.add('pseudo-fullscreen');
       }
@@ -241,6 +346,9 @@
     }
 
     async function exitFullscreen() {
+      wantFullscreen = false;
+      stage.classList.remove('fs-hud-hidden');
+      resetStageZoom(false);
       document.body.classList.remove('pseudo-fullscreen');
       try {
         if (document.fullscreenElement && document.exitFullscreen) await document.exitFullscreen();
@@ -285,19 +393,21 @@
     }
 
     function syncCanvasGeometry() {
-      const rect = video.getBoundingClientRect();
+      const boxW = video.offsetWidth || video.clientWidth || stage.clientWidth;
+      const boxH = video.offsetHeight || video.clientHeight || stage.clientHeight;
       const vw = video.videoWidth || 1280;
       const vh = video.videoHeight || 720;
       const aspect = vw / vh;
-      const boxAspect = rect.width / Math.max(1, rect.height);
-      let drawW = rect.width, drawH = rect.height, offX = 0, offY = 0;
+      const boxAspect = boxW / Math.max(1, boxH);
+      let drawW = boxW, drawH = boxH, offX = 0, offY = 0;
       if (boxAspect > aspect) {
-        drawW = rect.height * aspect;
-        offX = (rect.width - drawW) / 2;
+        drawW = boxH * aspect;
+        offX = (boxW - drawW) / 2;
       } else {
-        drawH = rect.width / aspect;
-        offY = (rect.height - drawH) / 2;
+        drawH = boxW / aspect;
+        offY = (boxH - drawH) / 2;
       }
+      videoBox = { left: video.offsetLeft + offX, top: video.offsetTop + offY, width: drawW, height: drawH };
       const dpr = window.devicePixelRatio || 1;
       for (const c of [canvas, telCanvas]) {
         c.style.left = `${video.offsetLeft + offX}px`;
@@ -309,13 +419,27 @@
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       telCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (zoomLevel > 1.001) {
+        applyStageTransform(zoomLevel, panX, panY, false);
+      }
       redrawTelestration();
+    }
+
+    function onFullscreenChange() {
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        document.body.classList.remove('pseudo-fullscreen');
+      } else {
+        wantFullscreen = false;
+        stage.classList.remove('fs-hud-hidden');
+        resetStageZoom(false);
+      }
+      setTimeout(syncCanvasGeometry, 50);
     }
 
     new ResizeObserver(syncCanvasGeometry).observe(video);
     video.addEventListener('loadedmetadata', syncCanvasGeometry);
-    document.addEventListener('fullscreenchange', () => setTimeout(syncCanvasGeometry, 50));
-    document.addEventListener('webkitfullscreenchange', () => setTimeout(syncCanvasGeometry, 50));
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange);
     window.addEventListener('resize', () => setTimeout(syncCanvasGeometry, 50));
 
     function normPos(ev) {
@@ -388,27 +512,49 @@
       }
     }
 
+    function cancelActiveTelestrationStroke(pointerId = null) {
+      if (activeShape) {
+        activeShape = null;
+      }
+      if (pointerId !== null && telPendingAnglePointerId === pointerId && pendingAnglePts.length > 0) {
+        pendingAnglePts.pop();
+        telPendingAnglePointerId = null;
+      }
+      if (activeTelPointerId !== null) {
+        try {
+          if (telCanvas.hasPointerCapture && telCanvas.hasPointerCapture(activeTelPointerId)) {
+            telCanvas.releasePointerCapture(activeTelPointerId);
+          }
+        } catch (_) {}
+        activeTelPointerId = null;
+      }
+      redrawTelestration();
+    }
+
     telCanvas.addEventListener('pointerdown', (ev) => {
-      if (telTool === 'off') return;
+      if (telTool === 'off' || zoomPointers.size >= 2 || gestureHadPinch) return;
       ev.preventDefault();
       const pt = normPos(ev);
       const color = document.getElementById('telColor').value;
       if (telTool === 'angle') {
         pendingAnglePts.push(pt);
+        telPendingAnglePointerId = ev.pointerId;
         if (pendingAnglePts.length === 3) {
           telShapes.push({ type: 'angle', color, pts: [...pendingAnglePts] });
           pendingAnglePts = [];
+          telPendingAnglePointerId = null;
         }
         redrawTelestration();
         return;
       }
+      activeTelPointerId = ev.pointerId;
       activeShape = { type: telTool, color, pts: telTool === 'line' ? [pt, pt] : [pt] };
-      telCanvas.setPointerCapture(ev.pointerId);
+      try { telCanvas.setPointerCapture(ev.pointerId); } catch (_) {}
       redrawTelestration();
     });
 
     telCanvas.addEventListener('pointermove', (ev) => {
-      if (!activeShape) return;
+      if (!activeShape || zoomPointers.size >= 2 || gestureHadPinch) return;
       const pt = normPos(ev);
       if (activeShape.type === 'pen') activeShape.pts.push(pt);
       else if (activeShape.type === 'line') activeShape.pts[1] = pt;
@@ -416,6 +562,7 @@
     });
 
     function finishDraw() {
+      activeTelPointerId = null;
       if (activeShape) {
         telShapes.push(activeShape);
         activeShape = null;
@@ -424,6 +571,179 @@
     }
     telCanvas.addEventListener('pointerup', finishDraw);
     telCanvas.addEventListener('pointercancel', finishDraw);
+
+    function isHudTarget(target) {
+      return !!(target && target.closest('#fsControls, #zoomPill, #fsEnterCornerBtn, button, input, select, a'));
+    }
+
+    function stageLocalPoint(clientX, clientY) {
+      const sr = stage.getBoundingClientRect();
+      return { x: clientX - sr.left, y: clientY - sr.top };
+    }
+
+    function rubberBandZoom(raw) {
+      if (raw < MIN_ZOOM) return Math.max(0.85, MIN_ZOOM - (MIN_ZOOM - raw) * 0.45);
+      if (raw > MAX_ZOOM) return Math.min(MAX_ZOOM + 0.6, MAX_ZOOM + (raw - MAX_ZOOM) * 0.2);
+      return raw;
+    }
+
+    function beginPinchFromPointers() {
+      const pts = Array.from(zoomPointers.values());
+      if (pts.length < 2) return;
+      const [p1, p2] = pts;
+      const midX = (p1.x + p2.x) / 2;
+      const midY = (p1.y + p2.y) / 2;
+      const dist0 = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      pinchStart = {
+        dist0,
+        zoom0: zoomLevel,
+        contentX: (midX - panX) / zoomLevel,
+        contentY: (midY - panY) / zoomLevel
+      };
+    }
+
+    stage.addEventListener('pointerdown', (ev) => {
+      if (!isFullscreenActive() || isHudTarget(ev.target)) return;
+      if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+
+      const pt = stageLocalPoint(ev.clientX, ev.clientY);
+      zoomPointers.set(ev.pointerId, { x: pt.x, y: pt.y, startX: pt.x, startY: pt.y });
+      stageViewport.classList.remove('zoom-animating');
+
+      if (zoomPointers.size === 1) {
+        gestureHadPinch = false;
+        pinchStart = null;
+        panStart = { x: pt.x, y: pt.y, panX, panY, moved: false };
+      } else if (zoomPointers.size === 2) {
+        gestureHadPinch = true;
+        panStart = null;
+        const firstId = zoomPointers.keys().next().value;
+        cancelActiveTelestrationStroke(firstId);
+        beginPinchFromPointers();
+      }
+    }, { capture: true });
+
+    stage.addEventListener('pointermove', (ev) => {
+      if (!isFullscreenActive() || !zoomPointers.has(ev.pointerId)) return;
+      const pt = stageLocalPoint(ev.clientX, ev.clientY);
+      const entry = zoomPointers.get(ev.pointerId);
+      entry.x = pt.x;
+      entry.y = pt.y;
+
+      if (zoomPointers.size >= 2) {
+        if (!pinchStart) beginPinchFromPointers();
+        const [p1, p2] = Array.from(zoomPointers.values());
+        const dist = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+        const midX = (p1.x + p2.x) / 2;
+        const midY = (p1.y + p2.y) / 2;
+        const nextZoom = rubberBandZoom(pinchStart.zoom0 * (dist / pinchStart.dist0));
+        const nextPanX = midX - pinchStart.contentX * nextZoom;
+        const nextPanY = midY - pinchStart.contentY * nextZoom;
+        applyStageTransform(nextZoom, nextPanX, nextPanY, false);
+        const clampedReadout = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, nextZoom));
+        showStageToast(`${clampedReadout.toFixed(1)}x`);
+        return;
+      }
+
+      if (zoomPointers.size === 1 && panStart && telTool === 'off') {
+        const travel = Math.hypot(pt.x - entry.startX, pt.y - entry.startY);
+        if (travel >= 8) panStart.moved = true;
+        if (zoomLevel > 1.01 && panStart.moved) {
+          applyStageTransform(zoomLevel, panStart.panX + (pt.x - panStart.x), panStart.panY + (pt.y - panStart.y), false);
+        }
+      }
+    }, { capture: true });
+
+    function handleStagePointerEnd(ev) {
+      if (!zoomPointers.has(ev.pointerId)) return;
+      const entry = zoomPointers.get(ev.pointerId);
+      const travel = Math.hypot(entry.x - entry.startX, entry.y - entry.startY);
+      const hadMovedPan = panStart ? panStart.moved : false;
+      zoomPointers.delete(ev.pointerId);
+
+      if (zoomPointers.size === 1) {
+        pinchStart = null;
+        if (zoomLevel < 1.06) {
+          applyStageTransform(1, 0, 0, true);
+        } else if (zoomLevel > MAX_ZOOM) {
+          applyStageTransform(MAX_ZOOM, panX, panY, true);
+        }
+        const rem = zoomPointers.values().next().value;
+        panStart = { x: rem.x, y: rem.y, panX, panY, moved: true };
+        return;
+      }
+
+      if (zoomPointers.size === 0) {
+        const wasPinch = gestureHadPinch;
+        pinchStart = null;
+        panStart = null;
+        gestureHadPinch = false;
+
+        if (zoomLevel < 1.06) {
+          applyStageTransform(1, 0, 0, true);
+        } else if (zoomLevel > MAX_ZOOM) {
+          applyStageTransform(MAX_ZOOM, panX, panY, true);
+        }
+
+        if (
+          ev.type === 'pointerup' &&
+          !wasPinch &&
+          !hadMovedPan &&
+          travel < 8 &&
+          telTool === 'off' &&
+          isFullscreenActive() &&
+          !isHudTarget(ev.target)
+        ) {
+          stage.classList.toggle('fs-hud-hidden');
+        }
+      }
+    }
+
+    stage.addEventListener('pointerup', handleStagePointerEnd, { capture: true });
+    stage.addEventListener('pointercancel', handleStagePointerEnd, { capture: true });
+
+    // Prevent iPadOS / iOS Safari from intercepting two-finger pinch to zoom page UI
+    function preventSafariGesture(ev) {
+      if (isFullscreenActive()) ev.preventDefault();
+    }
+    stage.addEventListener('gesturestart', preventSafariGesture, { passive: false });
+    stage.addEventListener('gesturechange', preventSafariGesture, { passive: false });
+    stage.addEventListener('gestureend', preventSafariGesture, { passive: false });
+    stage.addEventListener('touchstart', (ev) => {
+      if (isFullscreenActive() && !isHudTarget(ev.target)) ev.preventDefault();
+    }, { passive: false });
+    stage.addEventListener('touchmove', (ev) => {
+      if (isFullscreenActive() && !isHudTarget(ev.target)) ev.preventDefault();
+    }, { passive: false });
+    window.addEventListener('blur', () => resetStageZoomIfStuck());
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) resetStageZoomIfStuck();
+    });
+    function resetStageZoomIfStuck() {
+      zoomPointers.clear();
+      pinchStart = null;
+      panStart = null;
+      gestureHadPinch = false;
+      if (zoomLevel < 1.06) applyStageTransform(1, 0, 0, true);
+    }
+
+    // Optional Mac trackpad pinch-zoom / pan inside fullscreen
+    stage.addEventListener('wheel', (ev) => {
+      if (!isFullscreenActive() || isHudTarget(ev.target)) return;
+      if (!ev.ctrlKey && zoomLevel <= 1.01) return;
+      ev.preventDefault();
+      if (ev.ctrlKey) {
+        const pt = stageLocalPoint(ev.clientX, ev.clientY);
+        const factor = Math.exp(-ev.deltaY * 0.01);
+        const nextZoom = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoomLevel * factor));
+        const cx = (pt.x - panX) / zoomLevel;
+        const cy = (pt.y - panY) / zoomLevel;
+        applyStageTransform(nextZoom, pt.x - cx * nextZoom, pt.y - cy * nextZoom, false);
+        showStageToast(`${nextZoom.toFixed(1)}x`);
+      } else {
+        applyStageTransform(zoomLevel, panX - ev.deltaX, panY - ev.deltaY, false);
+      }
+    }, { passive: false });
 
     document.querySelectorAll('[data-tel-tool]').forEach((btn) => {
       btn.onclick = () => {
@@ -976,7 +1296,9 @@
     document.getElementById('fsBtn').onclick = enterFullscreen;
     document.getElementById('fsEnterCornerBtn').onclick = enterFullscreen;
     document.getElementById('fsExitBtn').onclick = exitFullscreen;
-    video.addEventListener('dblclick', toggleFullscreen);
+    video.addEventListener('dblclick', () => {
+      if (!isFullscreenActive()) enterFullscreen();
+    });
     document.addEventListener('keydown', (e) => {
       const tag = (e.target && e.target.tagName) || '';
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
